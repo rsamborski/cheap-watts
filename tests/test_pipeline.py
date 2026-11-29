@@ -870,3 +870,310 @@ def test_execute_run_retries_transient_api_failures_before_failing_or_recovering
     failure_emails = [m for m in sent_emails if "Optimization cycle failed" in str(m["Subject"])]
     assert len(failure_emails) == 1
     assert "Open-Meteo request failed with HTTP 503" in failure_emails[0].get_content()
+
+
+def test_overnight_ev_charging_replans_deye_to_cheapest_daytime_hours(
+    tmp_path: Path,
+) -> None:
+    warsaw = ZoneInfo("Europe/Warsaw")
+    day_00 = datetime(2026, 11, 28, 0, 0, tzinfo=warsaw)
+
+    # 48h tariffs: Nov 29 has cheapest 09:00-13:00 (0.20), moderate 13:00-15:00 &
+    # 16:00-17:00 (0.35), higher 15:00-16:00 (0.85), and expensive night/evening (0.95).
+    rates = [0.95] * 48
+    for h in (33, 34, 35, 36):  # Nov 29 09:00-13:00
+        rates[h] = 0.20
+    for h in (37, 38, 40):  # Nov 29 13:00-15:00 & 16:00-17:00
+        rates[h] = 0.35
+    rates[39] = 0.85  # Nov 29 15:00-16:00
+
+    all_frames: list[dict[str, object]] = []
+    for idx, price in enumerate(rates):
+        s_utc = (day_00 + timedelta(hours=idx)).astimezone(UTC)
+        e_utc = (day_00 + timedelta(hours=idx + 1)).astimezone(UTC)
+        all_frames.append(
+            {
+                "start": s_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": e_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "metrics": {"pricing": {"full_price": price}},
+            }
+        )
+
+    def pstryk_handler(req: httpx.Request) -> httpx.Response:
+        win_start = req.url.params.get("window_start")
+        win_end = req.url.params.get("window_end")
+        filtered = [
+            f
+            for f in all_frames
+            if (win_start is None or str(f["start"]) >= win_start)
+            and (win_end is None or str(f["end"]) <= win_end)
+        ]
+        return httpx.Response(200, json={"frames": filtered, "summary": {}})
+
+    solar_bytes = json.dumps(
+        {
+            "hourly": {
+                "time": [
+                    (day_00 + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(48)
+                ],
+                "shortwave_radiation": [0.0] * 48,
+            }
+        }
+    ).encode("utf-8")
+
+    mini_tele = {
+        "soc": 44,
+        "plugged": False,
+        "charging": False,
+        "time_remaining": 0,
+        "lat": 52.2900,
+        "lon": 21.1000,
+    }
+
+    def mini_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "telematicData": {
+                    "vehicle.drivetrain.batteryManagement.header": {"value": mini_tele["soc"]},
+                    "vehicle.drivetrain.electricEngine.charging.status": {
+                        "value": "CHARGINGACTIVE" if mini_tele["charging"] else "NOCHARGING"
+                    },
+                    "vehicle.body.chargingPort.status": {
+                        "value": "CONNECTED" if mini_tele["plugged"] else "DISCONNECTED"
+                    },
+                    "vehicle.drivetrain.electricEngine.charging.timeRemaining": {
+                        "value": mini_tele["time_remaining"]
+                    },
+                    "vehicle.cabin.infotainment.navigation.currentLocation.latitude": {
+                        "value": str(mini_tele["lat"])
+                    },
+                    "vehicle.cabin.infotainment.navigation.currentLocation.longitude": {
+                        "value": str(mini_tele["lon"])
+                    },
+                }
+            },
+        )
+
+    tokens_file = tmp_path / "data" / "cardata_tokens.json"
+    CarDataTokenStore(tokens_file).upsert(
+        "mini",
+        CarDataTokenRecord(
+            access_token=SecretStr("test-api-key"),
+            refresh_token=SecretStr("test-api-key"),
+            expires_at=datetime.now(tz=UTC) + timedelta(hours=72),
+            client_id="example-mini-client",
+            vin="WMW0000000EXAMPLE2",
+            container_id="CONT0000EXAMPLE2",
+        ),
+    )
+
+    hw_state = {"soc": 42}
+    modbus_writes: list[tuple[int, list[int]]] = []
+    tou_regs = [0] * 32
+    tou_regs[0] = 0xFF
+    for idx, hhmm in enumerate((0, 400, 800, 1200, 1600, 2000)):
+        tou_regs[2 + idx] = hhmm
+        tou_regs[20 + idx] = 15
+
+    class FakeModbus:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def read_holding_registers(self, register_addr: int, quantity: int) -> list[int]:
+            if register_addr == 588:
+                tele = [0] * quantity
+                tele[0] = hw_state["soc"]
+                return tele
+            return list(tou_regs)
+
+        def write_multiple_holding_registers(self, register_addr: int, values: list[int]) -> None:
+            modbus_writes.append((register_addr, list(values)))
+            if register_addr == 146:
+                tou_regs[0] = values[0]
+            elif register_addr == 148:
+                tou_regs[2:8] = list(values)
+            elif register_addr == 166:
+                tou_regs[20 : 20 + len(values)] = list(values)
+
+        def disconnect(self) -> None:
+            pass
+
+    sent_emails: list[EmailMessage] = []
+
+    class FakeSmtp:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def __enter__(self) -> FakeSmtp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def ehlo(self) -> None:
+            pass
+
+        def starttls(self, **_kw: object) -> None:
+            pass
+
+        def login(self, *_a: object) -> None:
+            pass
+
+        def send_message(self, msg: EmailMessage) -> None:
+            sent_emails.append(msg)
+
+    transports = {
+        "pstryk": httpx.MockTransport(pstryk_handler),
+        "solar": httpx.MockTransport(lambda _r: httpx.Response(200, content=solar_bytes)),
+        "cardata": httpx.MockTransport(mini_handler),
+    }
+
+    settings = Settings(
+        _env_file=None,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "data" / "state.json",
+        cardata_tokens_file=tokens_file,
+        pstryk_api_key=SecretStr("test-api-key"),
+        solar_latitude=52.2300,
+        solar_longitude=21.0100,
+        solar_kwp=5.0,
+        home_radius_meters=200.0,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=2.0,
+        typical_daily_usage_kwh=12.0,
+        usage_buffer_pct=10.0,
+        solar_sufficient_kwh_threshold=12.0,
+        ev_max_charge_kw=11.0,
+        deye_modbus_host="192.168.1.50",
+        deye_logger_serial="2700012345",
+        mini_cardata_client_id="example-mini-client",
+        smtp_host="smtp.example.com",
+        smtp_from_email="alerts@example.com",
+        smtp_to_email="owner@example.com",
+    )
+
+    store = StateStore(settings.state_file)
+
+    # 1. Nov 28 15:00 (MINI away at 44%): Deye schedules cheapest 09:00-13:00 (1st email)
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 28, 15, 0, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) == 2
+    assert len(sent_emails) == 1
+    state_1 = store.load()
+    assert [(s.start_time, s.end_time) for s in state_1.last_deye_schedule if s.grid_charge] == [
+        ("09:00", "13:00")
+    ]
+    assert state_1.deye_plan_ev_constraints == {}
+
+    # 2. Nov 28 17:00 (MINI arrives at 40%): EV 09:00-12:00 shifts Deye to 12:00-15:00 & 16:00-17:00
+    hw_state["soc"] = 28
+    mini_tele.update({"soc": 40, "lat": 52.2301, "lon": 21.0101})
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 28, 17, 0, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) == 4
+    assert len(sent_emails) == 2
+    state_2 = store.load()
+    assert [(s.start_time, s.end_time) for s in state_2.last_deye_schedule if s.grid_charge] == [
+        ("12:00", "15:00"),
+        ("16:00", "17:00"),
+    ]
+    assert "mini" in state_2.deye_plan_ev_constraints
+
+    # 3. Nov 28 22:00 (plugged in 39%) & Nov 29 01:30 (charging 44%, 150m left): sticky-locked
+    hw_state["soc"] = 15
+    mini_tele.update({"soc": 39, "plugged": True, "charging": False, "time_remaining": 0})
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 28, 22, 0, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+
+    mini_tele.update({"soc": 44, "plugged": True, "charging": True, "time_remaining": 150})
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 29, 1, 30, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) == 4
+    assert len(sent_emails) == 2
+
+    # 4. Nov 29 03:30 (MINI finished charging at 80% > 40%): replans Deye back to 09:00-13:00!
+    mini_tele.update({"soc": 80, "plugged": True, "charging": False, "time_remaining": 0})
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 29, 3, 30, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) == 6
+    assert len(sent_emails) == 3
+    assert "Deye TOU schedule updated" in str(sent_emails[2]["Subject"])
+    assert "ev_constraint_cleared" in sent_emails[2].get_content()
+    state_4 = store.load()
+    assert [(s.start_time, s.end_time) for s in state_4.last_deye_schedule if s.grid_charge] == [
+        ("09:00", "13:00")
+    ]
+    assert state_4.deye_plan_ev_constraints == {}
+
+    # 5. Nov 29 04:00 & 08:30: stays sticky-locked on 09:00-13:00 with 0 extra writes or emails
+    for ts in (
+        datetime(2026, 11, 29, 4, 0, tzinfo=warsaw),
+        datetime(2026, 11, 29, 8, 30, tzinfo=warsaw),
+    ):
+        assert (
+            execute_run(
+                settings,
+                force_dry_run=False,
+                transports=transports,
+                modbus_factory=FakeModbus,
+                smtp_factory=FakeSmtp,
+                now=ts,
+            )
+            == 0
+        )
+        _clear_app_loggers()
+    assert len(modbus_writes) == 6
+    assert len(sent_emails) == 3

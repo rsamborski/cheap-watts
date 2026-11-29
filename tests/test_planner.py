@@ -9,13 +9,16 @@ from src.config import Settings
 from src.engine.planner import (
     build_idle_tou_slots,
     ev_conflicts_with_locked_tou,
+    extract_ev_constraints,
     is_tou_grid_charging_at,
     map_windows_to_tou_slots,
     plan_charging_schedule,
     should_replan_deye_schedule,
 )
 from src.models import (
+    ChargingPlan,
     DaylightWindow,
+    EvChargeRecommendation,
     InverterStatus,
     PriceSlot,
     SolarForecast,
@@ -1165,4 +1168,241 @@ def test_joint_ev_and_deye_optimization_avoids_morning_tariff_cliff() -> None:
         False,
         now,
         WARSAW,
+    ) == (True, "ev_window_changed")
+
+
+def test_should_replan_deye_schedule_when_ev_constraint_clears_or_transitions() -> None:
+    base = datetime(2026, 11, 28, 0, 0, tzinfo=WARSAW)
+    t_plan = datetime(2026, 11, 28, 17, 0, tzinfo=WARSAW)
+    t_charging = datetime(2026, 11, 29, 1, 30, tzinfo=WARSAW)
+    t_done = datetime(2026, 11, 29, 3, 30, tzinfo=WARSAW)
+
+    # Day 1 (Nov 29): cheapest 09:00-13:00 (0.20), moderate 13:00-15:00 & 16:00-17:00 (0.35)
+    rates = [0.95] * 48
+    for h in (33, 34, 35, 36):  # Nov 29 09:00-13:00
+        rates[h] = 0.20
+    for h in (37, 38, 40):  # Nov 29 13:00-15:00 & 16:00-17:00
+        rates[h] = 0.35
+    rates[39] = 0.85  # Nov 29 15:00-16:00
+    prices = _make_hourly_prices(base, rates)
+    forecast = _make_solar_forecast(base, [0.0] * 48)
+    settings = Settings(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=2.0,
+        typical_daily_usage_kwh=12.0,
+        usage_buffer_pct=10.0,
+        solar_sufficient_kwh_threshold=12.0,
+        ev_max_charge_kw=11.0,
+    )
+
+    mini_low = VehicleStatus(
+        vehicle_key="mini",
+        display_name="MINI",
+        soc_pct=40,
+        is_at_home=True,
+        distance_from_home_m=15.0,
+        fetched_at=t_plan,
+    )
+    ev_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=28),
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_low],
+        now=t_plan,
+    )
+    assert len(ev_plan.ev_recommendations) == 1
+    assert ev_plan.ev_recommendations[0].recommended_window == "09:00-12:00"
+    ev_constraints = extract_ev_constraints(ev_plan)
+    assert list(ev_constraints.keys()) == ["mini"]
+    assert ev_constraints["mini"].startswith("window:09:00-12:00@")
+
+    # Verify extract_ev_constraints handles no EV, active charging, and empty-slots fallback
+    no_ev_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=15),
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[],
+        now=t_done,
+    )
+    assert extract_ev_constraints(no_ev_plan) == {}
+    empty_slot_plan = ChargingPlan(
+        generated_at=t_plan,
+        solar_sufficient=False,
+        expected_pv_kwh=0.0,
+        ev_recommendations=[
+            EvChargeRecommendation(
+                vehicle_key="bmw",
+                display_name="BMW",
+                soc_pct=15,
+                threshold_pct=20,
+                mode="grid_cheap",
+                recommended_window="10:00-13:00",
+                slots=[],
+            )
+        ],
+    )
+    assert extract_ev_constraints(empty_slot_plan) == {"bmw": "window:10:00-13:00"}
+
+    locked_inv = _make_inverter(soc=15, tou_slots=ev_plan.target_tou_slots)
+    state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in ev_plan.target_tou_slots],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_plan_ev_constraints=ev_constraints,
+    )
+
+    # 1. Overnight active charging that doesn't overlap locked TOU stays sticky-locked
+    mini_charging = VehicleStatus(
+        vehicle_key="mini",
+        display_name="MINI",
+        soc_pct=44,
+        is_plugged_in=True,
+        is_charging=True,
+        time_remaining_minutes=150,
+        is_at_home=True,
+        distance_from_home_m=15.0,
+        fetched_at=t_charging,
+    )
+    active_ev_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=locked_inv,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_charging],
+        now=t_charging,
+    )
+    assert extract_ev_constraints(active_ev_plan) == {"mini": "charging"}
+    assert should_replan_deye_schedule(
+        active_ev_plan, locked_inv, prices, state, False, t_charging, WARSAW
+    ) == (False, "sticky_daily_plan_locked")
+
+    # 2. EV finishes charging at 03:30 (SoC 80% > 40%) -> ev_constraint_cleared!
+    mini_done = VehicleStatus(
+        vehicle_key="mini",
+        display_name="MINI",
+        soc_pct=80,
+        is_plugged_in=True,
+        is_charging=False,
+        is_at_home=True,
+        distance_from_home_m=15.0,
+        fetched_at=t_done,
+    )
+    done_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=locked_inv,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_done],
+        now=t_done,
+    )
+    assert should_replan_deye_schedule(
+        done_plan, locked_inv, prices, state, False, t_done, WARSAW
+    ) == (True, "ev_constraint_cleared")
+
+    # 3. Transient CarData outage (degraded_vehicles) must NOT falsely clear EV constraints
+    degraded_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=locked_inv,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[],
+        now=t_done,
+    )
+    assert should_replan_deye_schedule(
+        degraded_plan,
+        locked_inv,
+        prices,
+        state,
+        False,
+        t_done,
+        WARSAW,
+        degraded_vehicles={"mini"},
+    ) == (False, "sticky_daily_plan_locked")
+
+    # 4. Active charging session above threshold clears when charging finishes
+    bmw_charging_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in ev_plan.target_tou_slots],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_plan_ev_constraints={"bmw": "charging"},
+    )
+    assert should_replan_deye_schedule(
+        done_plan, locked_inv, prices, bmw_charging_state, False, t_done, WARSAW
+    ) == (True, "ev_constraint_cleared")
+
+    # 5. Legacy state.json without deye_plan_ev_constraints still triggers via cleared_ev_vehicles
+    legacy_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in ev_plan.target_tou_slots],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_plan_ev_constraints={},
+    )
+    assert should_replan_deye_schedule(
+        done_plan,
+        locked_inv,
+        prices,
+        legacy_state,
+        False,
+        t_done,
+        WARSAW,
+        cleared_ev_vehicles={"mini"},
+    ) == (True, "ev_constraint_cleared")
+
+    # 6. Stopping active charge while still below threshold transitions "charging" -> "window:..."
+    mini_unplugged_low = VehicleStatus(
+        vehicle_key="mini",
+        display_name="MINI",
+        soc_pct=35,
+        is_plugged_in=False,
+        is_charging=False,
+        is_at_home=True,
+        distance_from_home_m=15.0,
+        fetched_at=t_done,
+    )
+    reopened_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=locked_inv,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_unplugged_low],
+        now=t_done,
+    )
+    charging_prior_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in ev_plan.target_tou_slots],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_plan_ev_constraints={"mini": "charging"},
+    )
+    assert should_replan_deye_schedule(
+        reopened_plan, locked_inv, prices, charging_prior_state, False, t_done, WARSAW
+    ) == (True, "ev_window_changed")
+
+    # 7. Missed window shifting to same HH:MM-HH:MM label on next day detects changed window_end
+    same_clock_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in ev_plan.target_tou_slots],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_plan_ev_constraints={},
+        vehicle_alerts={
+            "mini": VehicleAlertRecord(
+                last_notified_at=base + timedelta(hours=8),
+                last_notified_soc=35,
+                recommended_window="09:00-12:00",
+                window_start=base + timedelta(hours=9),
+                window_end=base + timedelta(hours=12),
+            )
+        },
+    )
+    assert should_replan_deye_schedule(
+        reopened_plan, locked_inv, prices, same_clock_state, False, t_done, WARSAW
     ) == (True, "ev_window_changed")

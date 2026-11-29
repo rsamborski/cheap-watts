@@ -30,7 +30,11 @@ from src.clients.retry import RetryPolicy
 from src.clients.solar import SolarArray, SolarForecastClient
 from src.config import Settings, load_settings
 from src.engine.diff import diff_tou_schedules, evaluate_cycle_actions
-from src.engine.planner import plan_charging_schedule, should_replan_deye_schedule
+from src.engine.planner import (
+    extract_ev_constraints,
+    plan_charging_schedule,
+    should_replan_deye_schedule,
+)
 from src.logging_setup import setup_logging
 from src.models import TouSlot, VehicleStatus
 from src.notify.email import SmtpNotifier
@@ -233,13 +237,14 @@ def _poll_vehicles_gracefully(
     logger: logging.Logger,
     transport: httpx.BaseTransport | None = None,
     retry_policy: RetryPolicy | None = None,
-) -> list[VehicleStatus]:
+) -> tuple[list[VehicleStatus], set[str]]:
     token_store = CarDataTokenStore(settings.cardata_tokens_file)
     vehicles = [v for v in build_cardata_vehicles(settings) if v.has_credentials(token_store)]
     if not vehicles:
-        return []
+        return [], set()
 
     statuses: list[VehicleStatus] = []
+    degraded: set[str] = set()
     with CarDataClient(
         base_url=settings.cardata_base_url,
         token_url=settings.cardata_token_url,
@@ -255,6 +260,7 @@ def _poll_vehicles_gracefully(
             try:
                 statuses.append(client.fetch_vehicle_status(veh))
             except Exception as exc:
+                degraded.add(veh.vehicle_key)
                 logger.warning(
                     "CarData poll failed for vehicle; continuing cycle without this EV",
                     extra={
@@ -263,7 +269,7 @@ def _poll_vehicles_gracefully(
                         "error": str(exc),
                     },
                 )
-    return statuses
+    return statuses, degraded
 
 
 def execute_run(
@@ -360,7 +366,7 @@ def execute_run(
         ) as solar_client:
             solar_forecast = solar_client.fetch_forecast(forecast_days=2)
 
-        vehicles = _poll_vehicles_gracefully(
+        vehicles, degraded_vehicles = _poll_vehicles_gracefully(
             settings=settings,
             logger=logger,
             transport=transport_map.get("cardata"),
@@ -373,6 +379,7 @@ def execute_run(
             if rec_state.postponed_until is not None and rec_state.postponed_until <= current_time:
                 StateStore.clear_vehicle_postponement(state, key)
 
+        cleared_ev_vehicles: set[str] = set()
         for veh in vehicles:
             threshold = (
                 settings.bmw_soc_threshold
@@ -380,6 +387,8 @@ def execute_run(
                 else settings.mini_soc_threshold
             )
             if not veh.is_charging and veh.soc_pct > threshold:
+                if veh.vehicle_key in state.vehicle_alerts:
+                    cleared_ev_vehicles.add(veh.vehicle_key)
                 StateStore.clear_vehicle_alert(state, veh.vehicle_key)
             elif veh.is_charging and veh.is_at_home is not False:
                 rec_state = state.vehicle_alerts.get(veh.vehicle_key)
@@ -422,6 +431,8 @@ def execute_run(
                 now=current_time,
                 tz=tz,
                 force_replan=force_deye_replan,
+                cleared_ev_vehicles=cleared_ev_vehicles,
+                degraded_vehicles=degraded_vehicles,
             )
             current_price_horizon = max((s.end for s in price_slots), default=None)
             if replan_deye:
@@ -501,6 +512,7 @@ def execute_run(
                 state.last_deye_schedule = [s.to_record() for s in plan.target_tou_slots]
                 state.deye_plan_horizon_end = current_price_horizon
                 state.deye_plan_solar_sufficient = plan.solar_sufficient
+                state.deye_plan_ev_constraints = extract_ev_constraints(plan)
 
         email_sent = False
         if decision.should_send_email:
