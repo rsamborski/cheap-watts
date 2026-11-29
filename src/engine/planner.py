@@ -1051,6 +1051,20 @@ def ev_conflicts_with_locked_tou(
     return False
 
 
+def extract_ev_constraints(plan: ChargingPlan) -> dict[str, str]:
+    """Return per-vehicle EV constraint descriptors active in `plan`."""
+    constraints: dict[str, str] = {}
+    for veh_key in sorted(plan.ev_actively_charging):
+        constraints[veh_key] = "charging"
+    for rec in sorted(plan.ev_recommendations, key=lambda r: r.vehicle_key):
+        if rec.slots:
+            end_utc = rec.slots[-1].end.astimezone(UTC).isoformat()
+            constraints[rec.vehicle_key] = f"window:{rec.recommended_window}@{end_utc}"
+        else:
+            constraints[rec.vehicle_key] = f"window:{rec.recommended_window}"
+    return constraints
+
+
 def should_replan_deye_schedule(
     fresh_plan: ChargingPlan,
     inverter: InverterStatus,
@@ -1060,6 +1074,8 @@ def should_replan_deye_schedule(
     now: datetime,
     tz: ZoneInfo,
     force_replan: bool = False,
+    cleared_ev_vehicles: Collection[str] = (),
+    degraded_vehicles: Collection[str] = (),
 ) -> tuple[bool, str]:
     """Decide whether Deye TOU slots may be updated or remain locked for the current horizon."""
     local_now = now.astimezone(tz)
@@ -1088,10 +1104,35 @@ def should_replan_deye_schedule(
     if is_tou_grid_charging_at(locked_slots, local_now):
         return False, "active_charging_window_locked"
 
+    degraded_set = set(degraded_vehicles)
+    fresh_constraints = extract_ev_constraints(fresh_plan)
+    prior_constraints = state.deye_plan_ev_constraints
+
+    if any(v not in fresh_constraints for v in cleared_ev_vehicles) or any(
+        veh_key not in fresh_constraints and veh_key not in degraded_set
+        for veh_key in prior_constraints
+    ):
+        return True, "ev_constraint_cleared"
+
+    if any(
+        (prior_val := prior_constraints.get(veh_key)) is not None
+        and fresh_val != "charging"
+        and prior_val != fresh_val
+        for veh_key, fresh_val in fresh_constraints.items()
+    ):
+        return True, "ev_window_changed"
+
     if any(
         (rec_state := state.vehicle_alerts.get(rec.vehicle_key)) is not None
         and rec_state.recommended_window is not None
-        and rec_state.recommended_window != rec.recommended_window
+        and (
+            rec_state.recommended_window != rec.recommended_window
+            or (
+                rec.slots
+                and rec_state.window_end is not None
+                and rec_state.window_end != rec.slots[-1].end
+            )
+        )
         for rec in fresh_plan.ev_recommendations
     ):
         return True, "ev_window_changed"

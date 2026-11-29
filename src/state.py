@@ -43,6 +43,7 @@ class AppState(BaseModel):
     last_deye_updated_at: datetime | None = None
     deye_plan_horizon_end: datetime | None = None
     deye_plan_solar_sufficient: bool | None = None
+    deye_plan_ev_constraints: dict[str, str] = Field(default_factory=dict)
     last_error_notified_at: datetime | None = None
     vehicle_alerts: dict[str, VehicleAlertRecord] = Field(default_factory=dict)
 
