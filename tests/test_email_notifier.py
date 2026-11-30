@@ -241,3 +241,57 @@ def test_solar_ev_recommendation_formatting_in_email() -> None:
     assert msg is not None
     assert not str(msg["Subject"]).startswith("[DRY-RUN]")
     assert "8A slow-charge on PV surplus" in msg.get_content()
+
+
+def test_cycle_email_renders_predicted_cost_and_baseline_savings() -> None:
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=WARSAW)
+    day_start = datetime(2026, 11, 20, 0, 0, tzinfo=WARSAW)
+    prices = [
+        PriceSlot(
+            start=day_start + timedelta(hours=h),
+            end=day_start + timedelta(hours=h + 1),
+            price_pln_kwh=0.25 if h in (14, 15) else 1.15,
+        )
+        for h in range(24)
+    ]
+    forecast = SolarForecast(
+        hours=[
+            SolarHour(
+                start=day_start + timedelta(hours=h),
+                end=day_start + timedelta(hours=h + 1),
+                irradiance_wm2=0.0,
+                estimated_kwh=0.0,
+            )
+            for h in range(24)
+        ],
+        fetched_at=now,
+    )
+    inverter = InverterStatus(
+        device_sn="2700012345",
+        battery_soc=30,
+        tou_enabled=True,
+        tou_slots=build_idle_tou_slots(15),
+        fetched_at=now,
+    )
+    plan = plan_charging_schedule(
+        settings=Settings(_env_file=None, battery_max_charge_kw=5.0),
+        inverter=inverter,
+        price_slots=prices,
+        solar_forecast=forecast,
+        now=now,
+    )
+    diff = diff_tou_schedules(inverter.tou_slots, plan.target_tou_slots)
+    decision = evaluate_cycle_actions(
+        plan=plan,
+        schedule_diff=diff,
+        state=AppState(),
+        cooldown_hours=12.0,
+        dry_run=True,
+        now=now,
+    )
+    msg = build_cycle_email(plan, decision, inverter, "a@example.com", "b@example.com")
+    assert msg is not None
+    body = msg.get_content()
+    assert "Est. Horizon Cost:" in body
+    assert "grid-OFF -> savings" in body
+    assert f"EstCost({plan.horizon_hours:.0f}h)=" in body

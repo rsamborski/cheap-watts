@@ -274,3 +274,118 @@ def test_noop_steady_state_cooldown_and_dry_run_invariants() -> None:
     ]
     assert diff_tou_schedules(shifted_slots, shifted_slots).has_changes is False
     assert diff_tou_schedules(shifted_slots, plan.target_tou_slots).has_changes is True
+
+
+def test_two_tier_email_gating_for_silent_mpc_writes_vs_notify_all_writes() -> None:
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=WARSAW)
+    day_start = datetime(2026, 11, 20, 0, 0, tzinfo=WARSAW)
+    prices = [
+        PriceSlot(
+            start=day_start + timedelta(hours=h),
+            end=day_start + timedelta(hours=h + 1),
+            price_pln_kwh=0.25 if h in (14, 15) else 0.95,
+        )
+        for h in range(24)
+    ]
+    forecast = SolarForecast(
+        hours=[
+            SolarHour(
+                start=day_start + timedelta(hours=h),
+                end=day_start + timedelta(hours=h + 1),
+                irradiance_wm2=0.0,
+                estimated_kwh=0.0,
+            )
+            for h in range(24)
+        ],
+        fetched_at=now,
+    )
+    inverter = InverterStatus(
+        device_sn="2700012345",
+        battery_soc=30,
+        tou_enabled=True,
+        tou_slots=build_idle_tou_slots(15),
+        fetched_at=now,
+    )
+    plan_no_ev = plan_charging_schedule(
+        settings=Settings(_env_file=None, battery_max_charge_kw=5.0),
+        inverter=inverter,
+        price_slots=prices,
+        solar_forecast=forecast,
+        now=now,
+    )
+    diff = diff_tou_schedules(inverter.tou_slots, plan_no_ev.target_tou_slots)
+    assert diff.has_changes is True
+
+    # 1. Default mode suppresses email for silent MPC/rotation writes, while writing live Deye
+    for silent_reason in ("mpc_cost_improvement", "window_completed_rotation"):
+        live_silent = evaluate_cycle_actions(
+            plan=plan_no_ev,
+            schedule_diff=diff,
+            state=AppState(),
+            cooldown_hours=12.0,
+            dry_run=False,
+            now=now,
+            deye_plan_reason=silent_reason,
+            notify_all_tou_writes=False,
+        )
+        assert live_silent.should_write_deye is True
+        assert live_silent.should_send_email is False
+
+        # 2. notify_all_tou_writes=True sends email on EVERY write in both live and dry-run modes
+        for dry_flag in (False, True):
+            verbose_write = evaluate_cycle_actions(
+                plan=plan_no_ev,
+                schedule_diff=diff,
+                state=AppState(),
+                cooldown_hours=12.0,
+                dry_run=dry_flag,
+                now=now,
+                deye_plan_reason=silent_reason,
+                notify_all_tou_writes=True,
+            )
+            assert verbose_write.should_send_email is True
+            assert verbose_write.should_write_deye is (not dry_flag)
+
+    # 3. High-signal EV alert STILL triggers email even when TOU change is mpc_cost_improvement
+    bmw_low = VehicleStatus(
+        vehicle_key="bmw",
+        display_name="BMW",
+        soc_pct=15,
+        is_at_home=True,
+        distance_from_home_m=15.0,
+        fetched_at=now,
+    )
+    plan_with_ev = plan_charging_schedule(
+        settings=Settings(_env_file=None, battery_max_charge_kw=5.0),
+        inverter=inverter,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[bmw_low],
+        now=now,
+    )
+    ev_decision = evaluate_cycle_actions(
+        plan=plan_with_ev,
+        schedule_diff=diff,
+        state=AppState(),
+        cooldown_hours=12.0,
+        dry_run=False,
+        now=now,
+        deye_plan_reason="mpc_cost_improvement",
+        notify_all_tou_writes=False,
+    )
+    assert ev_decision.should_send_email is True
+    assert len(ev_decision.notifiable_ev_recommendations) == 1
+
+    # 4. No-op never sends email even with notify_all_tou_writes=True
+    noop_diff = diff_tou_schedules(plan_no_ev.target_tou_slots, plan_no_ev.target_tou_slots)
+    noop_decision = evaluate_cycle_actions(
+        plan=plan_no_ev,
+        schedule_diff=noop_diff,
+        state=AppState(),
+        cooldown_hours=12.0,
+        dry_run=True,
+        now=now,
+        deye_plan_reason="mpc_cost_improvement",
+        notify_all_tou_writes=True,
+    )
+    assert noop_decision.should_send_email is False

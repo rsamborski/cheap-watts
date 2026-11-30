@@ -305,3 +305,41 @@ def test_cli_postpone_until_clear_no_run_and_status(
     assert rc_clear == 0
     assert "Cleared EV charging postponement for MINI." in capsys.readouterr().out
     assert "mini" not in StateStore(state_file).load().vehicle_alerts
+
+
+def test_cli_notify_all_writes_flag_silent_stdout_and_status_usage_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log_dir = tmp_path / "logs"
+    state_file = tmp_path / "data" / "state.json"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"LOG_DIR={log_dir.as_posix()}\nSTATE_FILE={state_file.as_posix()}\nDRY_RUN=false\n",
+        encoding="utf-8",
+    )
+
+    with patch("src.main.execute_run", return_value=0) as mock_run:
+        rc = main(["--env-file", str(env_file), "run", "--dry-run", "--notify-all-writes"])
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert captured.out == ""
+        assert mock_run.call_args.kwargs["force_dry_run"] is True
+        assert mock_run.call_args.kwargs["force_notify_all_writes"] is True
+
+    # Real run dry-run skips unconfigured cleanly and status renders Learned usage when present
+    with patch("builtins.print") as mock_print:
+        rc_real_dry = main(["--env-file", str(env_file), "run", "--dry-run", "--notify-all-writes"])
+    _clear_app_loggers()
+    assert rc_real_dry == 0
+    mock_print.assert_not_called()
+
+    from src.engine.usage import UsageProfileState, UsageProfileStore
+
+    UsageProfileStore(tmp_path / "data" / "usage_history.json").save(
+        UsageProfileState(weekday_hourly_kw=[0.5] * 24, weekday_sample_counts=[4] * 24)
+    )
+    rc_status = main(["--env-file", str(env_file), "status"])
+    status_out = capsys.readouterr().out
+    assert rc_status == 0
+    assert "Learned usage:" in status_out

@@ -32,11 +32,18 @@ from src.config import Settings, load_settings
 from src.engine.diff import diff_tou_schedules, evaluate_cycle_actions
 from src.engine.planner import (
     extract_ev_constraints,
+    is_tou_grid_charging_at,
     plan_charging_schedule,
     should_replan_deye_schedule,
 )
+from src.engine.usage import (
+    UsageProfileStore,
+    bootstrap_from_log_file,
+    learned_daily_summary,
+    record_telemetry_sample,
+)
 from src.logging_setup import setup_logging
-from src.models import TouSlot, VehicleStatus
+from src.models import PriceSlot, TouSlot, VehicleStatus
 from src.notify.email import SmtpNotifier
 from src.probe import (
     ProbeTarget,
@@ -46,7 +53,7 @@ from src.probe import (
     format_probe_report,
     run_probes,
 )
-from src.state import StateStore
+from src.state import PlannedWindowRecord, StateStore
 
 VehicleTarget = Literal["all", "bmw", "mini"]
 
@@ -80,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Simulate decisions and send [DRY-RUN] emails without modifying Deye settings.",
+    )
+    run_parser.add_argument(
+        "--notify-all-writes",
+        action="store_true",
+        default=False,
+        help="Send an email on every Deye TOU schedule change (including intra-day MPC updates).",
     )
 
     subparsers.add_parser(
@@ -272,10 +285,21 @@ def _poll_vehicles_gracefully(
     return statuses, degraded
 
 
+def _current_tariff_price(
+    price_slots: Sequence[PriceSlot],
+    now: datetime,
+) -> float | None:
+    for slot in price_slots:
+        if slot.start <= now < slot.end:
+            return slot.price_pln_kwh
+    return None
+
+
 def execute_run(
     settings: Settings,
     force_dry_run: bool = False,
     force_deye_replan: bool = False,
+    force_notify_all_writes: bool = False,
     transports: Mapping[ServiceName, httpx.BaseTransport] | None = None,
     modbus_factory: Callable[..., Any] | None = None,
     smtp_factory: Callable[..., Any] | None = None,
@@ -283,6 +307,7 @@ def execute_run(
 ) -> int:
     """Execute one full end-to-end optimization cycle."""
     effective_dry_run = force_dry_run or settings.dry_run
+    effective_notify_all_writes = force_notify_all_writes or settings.notify_all_tou_writes
     current_time = now or datetime.now(tz=UTC)
     run_id = uuid.uuid4().hex[:8]
     log_path = setup_logging(
@@ -364,7 +389,7 @@ def execute_run(
             extra_arrays=_build_extra_solar_arrays(settings),
             retry_policy=retry_policy,
         ) as solar_client:
-            solar_forecast = solar_client.fetch_forecast(forecast_days=2)
+            solar_forecast = solar_client.fetch_forecast(forecast_days=3)
 
         vehicles, degraded_vehicles = _poll_vehicles_gracefully(
             settings=settings,
@@ -403,6 +428,31 @@ def execute_run(
         ) as deye_client:
             inverter_status = deye_client.get_status()
             tz = ZoneInfo(settings.timezone)
+            usage_store = UsageProfileStore(settings.resolved_usage_history_file())
+            usage_profile = usage_store.load()
+            bootstrap_from_log_file(
+                profile=usage_profile,
+                log_path=log_path,
+                capacity_kwh=settings.battery_capacity_kwh,
+                min_soc=settings.battery_min_soc,
+                tz=tz,
+            )
+            ev_at_home_charging = any(v.is_charging and v.is_at_home is not False for v in vehicles)
+            record_telemetry_sample(
+                profile=usage_profile,
+                inverter=inverter_status,
+                now=current_time,
+                tz=tz,
+                capacity_kwh=settings.battery_capacity_kwh,
+                min_soc=settings.battery_min_soc,
+                price_pln_kwh=_current_tariff_price(price_slots, current_time),
+                ev_charging_at_home=ev_at_home_charging,
+                tou_grid_charging=is_tou_grid_charging_at(
+                    inverter_status.tou_slots, current_time.astimezone(tz)
+                ),
+            )
+            usage_store.save(usage_profile)
+
             active_postponements = StateStore.active_postponements(state, current_time)
             active_ev_windows = StateStore.active_ev_windows(state, current_time)
             paused_vehicles = StateStore.paused_missed_vehicles(
@@ -421,6 +471,7 @@ def execute_run(
                 postponed_vehicles=active_postponements,
                 active_ev_windows=active_ev_windows,
                 paused_vehicles=paused_vehicles,
+                usage_profile=usage_profile,
             )
             replan_deye, deye_plan_reason = should_replan_deye_schedule(
                 fresh_plan=fresh_plan,
@@ -433,6 +484,9 @@ def execute_run(
                 force_replan=force_deye_replan,
                 cleared_ev_vehicles=cleared_ev_vehicles,
                 degraded_vehicles=degraded_vehicles,
+                settings=settings,
+                solar_forecast=solar_forecast,
+                usage_profile=usage_profile,
             )
             current_price_horizon = max((s.end for s in price_slots), default=None)
             if replan_deye:
@@ -450,7 +504,7 @@ def execute_run(
                         "target_tou_slots": locked_slots,
                         "rationale": (
                             f"{fresh_plan.rationale}; "
-                            f"Deye TOU sticky lock active ({deye_plan_reason})"
+                            f"Deye TOU schedule held ({deye_plan_reason})"
                         ),
                     }
                 )
@@ -478,6 +532,8 @@ def execute_run(
                 dry_run=effective_dry_run,
                 now=current_time,
                 max_missed_renotifications=settings.max_missed_ev_renotifications,
+                deye_plan_reason=deye_plan_reason,
+                notify_all_tou_writes=effective_notify_all_writes,
             )
 
             logger.info(
@@ -488,9 +544,13 @@ def execute_run(
                     "dry_run": effective_dry_run,
                     "solar_sufficient": plan.solar_sufficient,
                     "grid_deficit_kwh": plan.grid_deficit_kwh,
+                    "predicted_optimized_cost_pln": plan.predicted_optimized_cost_pln,
+                    "predicted_baseline_cost_pln": plan.predicted_baseline_cost_pln,
+                    "predicted_savings_pln": plan.predicted_savings_pln,
                     "deye_replan": replan_deye,
                     "deye_plan_reason": deye_plan_reason,
                     "deye_changed": effective_diff.has_changes,
+                    "notify_all_writes": effective_notify_all_writes,
                     "ev_alerts": len(decision.notifiable_ev_recommendations),
                 },
             )
@@ -513,6 +573,10 @@ def execute_run(
                 state.deye_plan_horizon_end = current_price_horizon
                 state.deye_plan_solar_sufficient = plan.solar_sufficient
                 state.deye_plan_ev_constraints = extract_ev_constraints(plan)
+                state.deye_planned_windows = [
+                    PlannedWindowRecord(start=w.start, end=w.end, target_soc=w.target_soc)
+                    for w in plan.planned_windows
+                ]
 
         email_sent = False
         if decision.should_send_email:
@@ -596,6 +660,14 @@ def execute_status(settings: Settings) -> int:
     print(f"  Last run status: {state.last_run_status or 'n/a'}")
     horizon_str = state.deye_plan_horizon_end.isoformat() if state.deye_plan_horizon_end else "none"
     print(f"  Deye plan horizon: {horizon_str}")
+    usage_path = settings.resolved_usage_history_file()
+    if usage_path.exists():
+        usage_profile = UsageProfileStore(usage_path).load()
+        wd_kwh, we_kwh, total_samples = learned_daily_summary(usage_profile, settings)
+        print(
+            f"  Learned usage:   weekday={wd_kwh:.2f} kWh/day, "
+            f"weekend={we_kwh:.2f} kWh/day ({total_samples} samples)"
+        )
     tz = ZoneInfo(settings.timezone)
     for key in sorted(state.vehicle_alerts):
         rec = state.vehicle_alerts[key]
@@ -853,7 +925,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     settings = load_settings(env_file=env_file)
 
     if args.command == "run":
-        return execute_run(settings, force_dry_run=args.dry_run)
+        return execute_run(
+            settings,
+            force_dry_run=args.dry_run,
+            force_notify_all_writes=args.notify_all_writes,
+        )
     if args.command == "status":
         return execute_status(settings)
     if args.command == "probe":

@@ -254,6 +254,21 @@ class DeyeCloudClient:
                 default=0.0,
             ),
         )
+        today_load_kwh = self._lookup_optional_float(
+            metrics, ("dailyloadconsumption", "today_load_consumption", "loadenergy")
+        )
+        total_load_kwh = self._lookup_optional_float(
+            metrics, ("totalloadconsumption", "total_load_consumption")
+        )
+        today_pv_kwh = self._lookup_optional_float(
+            metrics, ("dailypvproduction", "dailyproduction")
+        )
+        today_grid_buy_kwh = self._lookup_optional_float(
+            metrics, ("dailyenergybought", "today_grid_buy")
+        )
+        today_grid_sell_kwh = self._lookup_optional_float(
+            metrics, ("dailyenergysold", "today_grid_sell")
+        )
 
         tou_enabled, tou_slots = self._parse_tou_config(tou_payload)
         status = InverterStatus(
@@ -263,6 +278,11 @@ class DeyeCloudClient:
             battery_power_w=battery_power_w,
             grid_power_w=grid_power_w,
             load_power_w=load_power_w,
+            today_load_kwh=today_load_kwh,
+            total_load_kwh=total_load_kwh,
+            today_pv_kwh=today_pv_kwh,
+            today_grid_buy_kwh=today_grid_buy_kwh,
+            today_grid_sell_kwh=today_grid_sell_kwh,
             tou_enabled=tou_enabled,
             tou_slots=tou_slots,
             fetched_at=datetime.now(tz=UTC),
@@ -406,6 +426,20 @@ class DeyeCloudClient:
         return default
 
     @staticmethod
+    def _lookup_optional_float(
+        metrics: dict[str, Any],
+        candidate_keys: tuple[str, ...],
+    ) -> float | None:
+        for key in candidate_keys:
+            raw = metrics.get(key)
+            if raw is not None:
+                try:
+                    return max(0.0, float(raw))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @staticmethod
     def _sum_pv_strings(metrics: dict[str, Any]) -> float:
         string_keys = (
             "pv1power",
@@ -495,6 +529,17 @@ _REG_TOU_ENABLE = 146  # bit 0 = global TOU enable, bits 1..7 = Mon..Sun
 _REG_TOU_TIME_1 = 148  # 148..153 = Slot 1..6 start HHMM (e.g. 400 -> "04:00")
 _REG_TOU_SOC_1 = 166  # 166..171 = Slot 1..6 target battery SoC (%)
 _REG_TOU_CHARGE_1 = 172  # 172..177 = Slot 1..6 charge flags (bit 0 = grid charge)
+
+_REG_ENERGY_START = 514
+_REG_ENERGY_LEN = 22  # 514..535 inclusive
+_REG_TODAY_BAT_CHARGE = 514  # 0.1 kWh, uint16
+_REG_TODAY_BAT_DISCHARGE = 515  # 0.1 kWh, uint16
+_REG_TODAY_GRID_BUY = 520  # 0.1 kWh, uint16
+_REG_TODAY_GRID_SELL = 521  # 0.1 kWh, uint16
+_REG_TODAY_LOAD = 526  # 0.1 kWh, uint16
+_REG_TOTAL_LOAD_LOW = 527  # 0.1 kWh, uint32 low word; 528 = high word
+_REG_TOTAL_LOAD_HIGH = 528
+_REG_TODAY_PV = 529  # 0.1 kWh, uint16
 
 _REG_TELEMETRY_START = 588
 _REG_TELEMETRY_LEN = 86  # 588..673 inclusive
@@ -655,6 +700,34 @@ class SolarmanV5Client:
         pv2_w = max(0, tel(_REG_PV2_POWER) & 0xFFFF)
         pv_power_w = float(pv1_w + pv2_w)
 
+        today_battery_charge_kwh: float | None = None
+        today_battery_discharge_kwh: float | None = None
+        today_grid_buy_kwh: float | None = None
+        today_grid_sell_kwh: float | None = None
+        today_load_kwh: float | None = None
+        total_load_kwh: float | None = None
+        today_pv_kwh: float | None = None
+        try:
+            raw_energy: Any = conn.read_holding_registers(
+                register_addr=_REG_ENERGY_START,
+                quantity=_REG_ENERGY_LEN,
+            )
+            if isinstance(raw_energy, list) and len(raw_energy) == _REG_ENERGY_LEN:
+
+                def eng(addr: int) -> int:
+                    return int(raw_energy[addr - _REG_ENERGY_START]) & 0xFFFF
+
+                today_battery_charge_kwh = round(eng(_REG_TODAY_BAT_CHARGE) * 0.1, 2)
+                today_battery_discharge_kwh = round(eng(_REG_TODAY_BAT_DISCHARGE) * 0.1, 2)
+                today_grid_buy_kwh = round(eng(_REG_TODAY_GRID_BUY) * 0.1, 2)
+                today_grid_sell_kwh = round(eng(_REG_TODAY_GRID_SELL) * 0.1, 2)
+                today_load_kwh = round(eng(_REG_TODAY_LOAD) * 0.1, 2)
+                raw_total_load = eng(_REG_TOTAL_LOAD_LOW) | (eng(_REG_TOTAL_LOAD_HIGH) << 16)
+                total_load_kwh = round(raw_total_load * 0.1, 2) if raw_total_load > 0 else None
+                today_pv_kwh = round(eng(_REG_TODAY_PV) * 0.1, 2)
+        except Exception as exc:
+            logger.debug("Optional Deye energy counter read skipped: %s", exc)
+
         tou_enabled = bool(tou(_REG_TOU_ENABLE) & 0x01)
         start_times = [
             _decode_modbus_hhmm(tou(_REG_TOU_TIME_1 + idx), slot_index=idx + 1) for idx in range(6)
@@ -687,6 +760,13 @@ class SolarmanV5Client:
             battery_power_w=battery_power_w,
             grid_power_w=grid_power_w,
             load_power_w=load_power_w,
+            today_load_kwh=today_load_kwh,
+            total_load_kwh=total_load_kwh,
+            today_pv_kwh=today_pv_kwh,
+            today_grid_buy_kwh=today_grid_buy_kwh,
+            today_grid_sell_kwh=today_grid_sell_kwh,
+            today_battery_charge_kwh=today_battery_charge_kwh,
+            today_battery_discharge_kwh=today_battery_discharge_kwh,
             tou_enabled=tou_enabled,
             tou_slots=slots,
             fetched_at=datetime.now(tz=UTC),
@@ -699,6 +779,11 @@ class SolarmanV5Client:
                 "port": self._port,
                 "battery_soc": status.battery_soc,
                 "pv_power_w": status.pv_power_w,
+                "load_power_w": status.load_power_w,
+                "grid_power_w": status.grid_power_w,
+                "battery_power_w": status.battery_power_w,
+                "today_load_kwh": status.today_load_kwh,
+                "total_load_kwh": status.total_load_kwh,
                 "tou_enabled": status.tou_enabled,
             },
         )

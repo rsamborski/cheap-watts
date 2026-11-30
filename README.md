@@ -14,11 +14,11 @@ A headless Home Energy Management System (HEMS) written in Python 3.12+ (`uv`), 
 
 ## ✨ Key Capabilities
 
-1. **PV-First Battery Strategy:**
-   - **Effective Daylight Window (`sunrise + 1h` .. `sunset - 1h`):** Uses Open-Meteo daily `sunrise` / `sunset` bounds so only irradiance inside `[sunrise + 1h, sunset - 1h)` counts toward solar charging (ignoring low-angle twilight hours).
-   - **Sufficient Sun (`24h effective PV >= SOLAR_SUFFICIENT_KWH_THRESHOLD`):** Turns Deye Time-of-Use (TOU) **grid-charging OFF** across all 6 slots so rooftop PV charges the home battery for free.
-   - **Low Sun / Cloudy Weather:** Excludes the untouchable `BATTERY_MIN_SOC` reserve from usable battery energy, projects battery state forward to the scheduled charging start using constant household consumption (`TYPICAL_DAILY_USAGE_KWH / 24`) offset by effective PV, applies `USAGE_BUFFER_PCT` (`+10%` default) to `TYPICAL_DAILY_USAGE_KWH`, and selects the globally cheapest **1–2 contiguous Pstryk windows** mapped cleanly onto Deye's 6-slot `00:00..24:00` TOU ring.
-   - **Sticky Daily TOU Plan:** Locks Deye TOU slots per Pstryk Day-Ahead tariff horizon (preventing mid-charge overwrites and night-to-night churn across 30-min cron runs), re-planning early only if an EV plugs in / conflicts, a prior EV charging constraint clears (e.g. after an EV finishes charging overnight or leaves home), or the solar sufficiency regime flips.
+1. **PV-First Holistic Cost Optimization & Learned Usage Profiling:**
+   - **Effective Daylight Window (`sunrise + 1h` .. `sunset - 1h`):** Uses 3-day Open-Meteo daily `sunrise` / `sunset` bounds so only irradiance inside `[sunrise + 1h, sunset - 1h)` counts toward solar charging (ignoring low-angle twilight hours).
+   - **30-Min Local Household Load Learning:** Samples local Solarman V5 energy registers (`514..535`, with power/`ΔSoC` fallback) during normal `cheap-watts run` cycles into `data/usage_history.json` (plus one-time bootstrap from `logs/cheap-watts.log`), learns separate weekday & weekend 24h EWMA profiles with active home EV charging excluded, blends recent 2h load trends over a 3h window, and applies `USAGE_BUFFER_PCT` (`+10%` default).
+   - **Full-Horizon Dynamic Programming & Partial Bridge Charging:** Minimizes total expected PLN net cost across all published Pstryk tariff hours (~36h + periodic continuation tail) accounting for `BATTERY_ROUND_TRIP_EFFICIENCY` (`0.90` default). Supports partial per-slot `target_soc` (e.g., an overnight bridge to cover an expensive morning tariff peak before charging to `95%` in a cheaper midday trough or free daytime PV) and unifies sunny/cloudy battery survival simulation.
+   - **Rolling MPC (`MIN_REPLAN_SAVINGS_PLN`) & Clock-Ring Rotation:** Re-evaluates every 30 minutes while locking active mid-charge slots, updating Deye TOU immediately on high-signal events (new tariffs, EV conflict/clearance, regime change), when completed windows rotate off the 24h clock ring, or when intra-day savings exceed `MIN_REPLAN_SAVINGS_PLN` (`1.0` PLN default). Computes optimized vs. no-grid-charge baseline horizon costs and estimated PLN savings.
 2. **EV Priority, Home Presence & Postponement (BMW & MINI):**
    - **CarData GPS Home Geofence:** Automatically checks vehicle GPS distance against `(SOLAR_LATITUDE, SOLAR_LONGITUDE)` within `HOME_RADIUS_METERS` (`200m` default). Away vehicles (`is_at_home=False`) defer EV charging alerts and never block home Deye TOU slots; planning triggers as soon as the vehicle arrives home.
    - **Active EV Session Detection:** If BMW CarData reports an EV at home is actively charging, skips redundant EV alerts and blocks those hours from Deye grid-charging.
@@ -27,9 +27,10 @@ A headless Home Energy Management System (HEMS) written in Python 3.12+ (`uv`), 
    - **Sun Slow-Charge vs. Cheap Grid:** Recommends daytime slow-charge (`EV_SLOW_CHARGE_AMPS`, e.g. `8A`) on sunny days and cheapest contiguous Pstryk hours on cloudy days.
 3. **Local LAN Inverter Control (Zero Cloud Rate Limits):**
    - Talks directly to the Deye / **SOLARMAN Smart** Wi-Fi stick logger over local TCP (`:8899` via `pysolarmanv5`), preserving weekday/generator bitmasks on TOU registers (`146, 148..153, 166..177`), with Deye Cloud Open API kept as an optional fallback.
-4. **Signal-Only SMTP Alerts & Safe `--dry-run` Mode:**
-   - Sends emails **only when actionable changes occur** (a Deye TOU schedule update or a new EV recommendation outside cooldown).
-   - `--dry-run` executes all live read APIs and planning, **strictly skips all Deye writes**, and prefixes change/alert emails with `[DRY-RUN]`.
+4. **Two-Tier SMTP Alerts, `--notify-all-writes` & Safe `--dry-run` Mode:**
+   - **Zero noise on no-ops:** Sends **0 emails** when the effective TOU schedule is unchanged and no new EV alert triggers (and prints nothing to `stdout`).
+   - **Default mode:** Sends emails for EV charging windows, errors, and high-signal TOU schedule transitions (new Day-Ahead tariffs, EV conflict/clearance, solar regime flips, initial plan). Routine intra-day MPC cost trims and completed-window rotations update Deye silently in logs.
+   - **`--notify-all-writes` (`NOTIFY_ALL_TOU_WRITES=true`):** Sends an email for **every** effective TOU change in both live `run` and `run --dry-run` (`[DRY-RUN]` prefix), ideal for cron monitoring/validation. `--dry-run` strictly skips all Deye writes.
 
 ---
 
@@ -121,6 +122,8 @@ uv run cheap-watts status
 
 # Run one full optimization cycle in safe simulation mode (no inverter writes, [DRY-RUN] emails):
 uv run cheap-watts run --dry-run
+# Optional: email every effective TOU change during validation (works in both --dry-run and live run):
+uv run cheap-watts run --dry-run --notify-all-writes
 
 # Run one live optimization cycle (applies Deye TOU updates when schedule changes):
 uv run cheap-watts run
@@ -141,8 +144,12 @@ uv run cheap-watts postpone -v mini --clear
 | `BATTERY_CAPACITY_KWH` | `10.0` | Total usable home battery capacity in kWh. |
 | `BATTERY_MIN_SOC` / `BATTERY_TARGET_SOC` | `20` / `95` | Discharge floor SoC (%) and max grid-charge ceiling SoC (%). |
 | `BATTERY_MAX_CHARGE_KW` | `5.0` | Expected grid charging power (kW) used to size window duration. |
-| `TYPICAL_DAILY_USAGE_KWH` | `12.0` | Typical 24h household consumption in kWh. |
-| `USAGE_BUFFER_PCT` | `10.0` | Safety buffer (%) added to `TYPICAL_DAILY_USAGE_KWH` for unexpected loads. |
+| `BATTERY_ROUND_TRIP_EFFICIENCY` | `0.90` | Battery charge/discharge round-trip efficiency used to filter uneconomic tariff spreads. |
+| `MIN_REPLAN_SAVINGS_PLN` | `1.0` | Minimum expected PLN savings required for an intra-day rolling MPC TOU replan. |
+| `TYPICAL_DAILY_USAGE_KWH` | `12.0` | Cold-start / fallback 24h household consumption in kWh before history is learned. |
+| `USAGE_BUFFER_PCT` | `10.0` | Safety buffer (%) added to predicted household usage for unexpected loads. |
+| `USAGE_HISTORY_FILE` | `""` (`<state_dir>/usage_history.json`) | Optional override path for persisted 30-min telemetry and weekday/weekend load profiles. |
+| `NOTIFY_ALL_TOU_WRITES` | `false` | Set `true` (or pass `--notify-all-writes`) to email on every effective TOU change (including intra-day MPC updates). |
 | `SOLAR_SUFFICIENT_KWH_THRESHOLD` | `12.0` | 24h PV kWh threshold at/above which Deye grid-charging is disabled. |
 | `BMW_SOC_THRESHOLD` / `MINI_SOC_THRESHOLD` | `20` / `40` | EV SoC (%) thresholds triggering charging recommendations. |
 | `EV_SLOW_CHARGE_AMPS` | `8` | Recommended slow-charge current (`6–16A`) during sunny PV windows. |

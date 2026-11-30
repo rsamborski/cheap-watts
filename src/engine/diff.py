@@ -11,6 +11,10 @@ from src.state import AppState, StateStore
 
 _MINUTES_PER_DAY = 24 * 60
 
+SILENT_TOU_REPLAN_REASONS: frozenset[str] = frozenset(
+    {"mpc_cost_improvement", "window_completed_rotation"}
+)
+
 
 def _hhmm_to_minutes(hhmm: str) -> int:
     hh_str, mm_str = hhmm.strip().split(":", maxsplit=1)
@@ -178,6 +182,8 @@ def evaluate_cycle_actions(
     dry_run: bool = False,
     now: datetime | None = None,
     max_missed_renotifications: int = 3,
+    deye_plan_reason: str = "initial_plan",
+    notify_all_tou_writes: bool = False,
 ) -> CycleDecision:
     """Determine Deye write and SMTP notification triggers enforcing dry-run and cooldowns."""
     notifiable: list[EvChargeRecommendation] = []
@@ -208,7 +214,10 @@ def evaluate_cycle_actions(
             suppressed.append(rec)
 
     should_write_deye = schedule_diff.has_changes and not dry_run
-    should_send_email = schedule_diff.has_changes or bool(notifiable)
+    tou_change_is_notifiable = schedule_diff.has_changes and (
+        notify_all_tou_writes or deye_plan_reason not in SILENT_TOU_REPLAN_REASONS
+    )
+    should_send_email = tou_change_is_notifiable or bool(notifiable)
     subject_prefix = "[DRY-RUN] " if dry_run else ""
 
     return CycleDecision(
