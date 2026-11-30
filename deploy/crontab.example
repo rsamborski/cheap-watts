@@ -20,7 +20,8 @@ PATH=/usr/local/bin:/usr/bin:/bin
 # ==============================================================================
 
 # --- Stage 1: Dry-Run Burn-In (enable first, then switch to Stage 2) ---
-# */30 * * * * docker run --rm --network host --env-file /opt/cheap-watts/.env -v /opt/cheap-watts/data:/app/data -v /opt/cheap-watts/logs:/app/logs ghcr.io/rsamborski/cheap-watts:latest run --dry-run >> /opt/cheap-watts/logs/cron.log 2>&1
+# Add --notify-all-writes during initial validation to email every effective TOU change (never on no-ops):
+# */30 * * * * docker run --rm --network host --env-file /opt/cheap-watts/.env -v /opt/cheap-watts/data:/app/data -v /opt/cheap-watts/logs:/app/logs ghcr.io/rsamborski/cheap-watts:latest run --dry-run --notify-all-writes >> /opt/cheap-watts/logs/cron.log 2>&1
 
 # --- Stage 2: Live Production Execution ---
 */30 * * * * docker run --rm --network host --env-file /opt/cheap-watts/.env -v /opt/cheap-watts/data:/app/data -v /opt/cheap-watts/logs:/app/logs ghcr.io/rsamborski/cheap-watts:latest run >> /opt/cheap-watts/logs/cron.log 2>&1

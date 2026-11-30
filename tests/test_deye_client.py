@@ -508,3 +508,102 @@ def test_solarman_and_cloud_write_tou_schedule_and_dry_run_invariant() -> None:
         )
         with pytest.raises(ValueError, match="Non-contiguous"):
             val_client.write_tou_schedule(bad_boundary, dry_run=True)
+
+
+def test_solarman_energy_registers_and_cloud_optional_counters() -> None:
+    telemetry, tou = _sample_modbus_blocks()
+    energy = [0] * 22  # 514..535
+    energy[514 - 514] = 45  # today_battery_charge_kwh = 4.5
+    energy[515 - 514] = 38  # today_battery_discharge_kwh = 3.8
+    energy[520 - 514] = 62  # today_grid_buy_kwh = 6.2
+    energy[521 - 514] = 14  # today_grid_sell_kwh = 1.4
+    energy[526 - 514] = 113  # today_load_kwh = 11.3
+    # uint32 total_load = 12345.6 kWh = 123456 * 0.1 kWh -> low=0xE240, high=0x0001
+    energy[527 - 514] = 123456 & 0xFFFF
+    energy[528 - 514] = (123456 >> 16) & 0xFFFF
+    energy[529 - 514] = 89  # today_pv_kwh = 8.9
+
+    class EnergyModbus:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def read_holding_registers(self, register_addr: int, quantity: int) -> list[int]:
+            if register_addr == 588 and quantity == 86:
+                return list(telemetry)
+            if register_addr == 146 and quantity == 32:
+                return list(tou)
+            if register_addr == 514 and quantity == 22:
+                return list(energy)
+            raise AssertionError(f"Unexpected read: {register_addr} x {quantity}")
+
+        def disconnect(self) -> None:
+            pass
+
+    with SolarmanV5Client(
+        host="192.168.1.50",
+        logger_serial=2700012345,
+        modbus_factory=EnergyModbus,
+    ) as client:
+        status = client.get_status()
+
+    assert status.today_battery_charge_kwh == pytest.approx(4.5)
+    assert status.today_battery_discharge_kwh == pytest.approx(3.8)
+    assert status.today_grid_buy_kwh == pytest.approx(6.2)
+    assert status.today_grid_sell_kwh == pytest.approx(1.4)
+    assert status.today_load_kwh == pytest.approx(11.3)
+    assert status.total_load_kwh == pytest.approx(12345.6)
+    assert status.today_pv_kwh == pytest.approx(8.9)
+
+    # Energy block read failure must degrade cleanly to None without failing get_status()
+    class FlakyEnergyModbus(EnergyModbus):
+        def read_holding_registers(self, register_addr: int, quantity: int) -> list[int]:
+            if register_addr == 514:
+                raise OSError("energy block unsupported")
+            return super().read_holding_registers(register_addr, quantity)
+
+    with SolarmanV5Client(
+        host="192.168.1.50",
+        logger_serial=2700012345,
+        modbus_factory=FlakyEnergyModbus,
+    ) as fallback_client:
+        fallback_status = fallback_client.get_status()
+
+    assert fallback_status.battery_soc == 74
+    assert fallback_status.today_load_kwh is None
+    assert fallback_status.total_load_kwh is None
+
+    # Deye Cloud optional energy counter extraction
+    latest_payload = {
+        "success": True,
+        "dataList": [
+            {"key": "SOC", "value": 65},
+            {"key": "DailyLoadConsumption", "value": "9.4"},
+            {"key": "TotalLoadConsumption", "value": "8543.2"},
+            {"key": "DailyPvProduction", "value": "12.1"},
+            {"key": "DailyEnergyBought", "value": "3.2"},
+            {"key": "DailyEnergySold", "value": "0.5"},
+            {"key": "DailyBatteryCharge", "value": "4.1"},
+            {"key": "DailyBatteryDischarge", "value": "2.9"},
+        ],
+    }
+    tou_payload = {"success": True, "touAction": "ON", "timeUseSettingItems": []}
+
+    with DeyeCloudClient(
+        device_sn="DEYE0000EXAMPLE1",
+        access_token=SecretStr("test-api-key"),
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json=latest_payload if r.url.path == "/v1.0/device/latest" else tou_payload,
+            )
+        ),
+    ) as cloud_client:
+        cloud_status = cloud_client.get_status()
+
+    assert cloud_status.today_load_kwh == pytest.approx(9.4)
+    assert cloud_status.total_load_kwh == pytest.approx(8543.2)
+    assert cloud_status.today_pv_kwh == pytest.approx(12.1)
+    assert cloud_status.today_grid_buy_kwh == pytest.approx(3.2)
+    assert cloud_status.today_grid_sell_kwh == pytest.approx(0.5)
+    assert cloud_status.today_battery_charge_kwh == pytest.approx(4.1)
+    assert cloud_status.today_battery_discharge_kwh == pytest.approx(2.9)

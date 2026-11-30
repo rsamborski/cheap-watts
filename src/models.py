@@ -244,6 +244,13 @@ class InverterStatus(BaseModel):
     battery_power_w: float = 0.0
     grid_power_w: float = 0.0
     load_power_w: float = Field(default=0.0, ge=0.0)
+    today_load_kwh: float | None = Field(default=None, ge=0.0)
+    total_load_kwh: float | None = Field(default=None, ge=0.0)
+    today_pv_kwh: float | None = Field(default=None, ge=0.0)
+    today_grid_buy_kwh: float | None = Field(default=None, ge=0.0)
+    today_grid_sell_kwh: float | None = Field(default=None, ge=0.0)
+    today_battery_charge_kwh: float | None = Field(default=None, ge=0.0)
+    today_battery_discharge_kwh: float | None = Field(default=None, ge=0.0)
     tou_enabled: bool = True
     tou_slots: list[TouSlot] = Field(default_factory=list)
     fetched_at: datetime
@@ -293,6 +300,16 @@ class EvChargeRecommendation(BaseModel):
     recommended_amps: int | None = Field(default=None, ge=6, le=32)
 
 
+class PlannedWindow(BaseModel):
+    """Timestamped grid-charging window across the planned horizon."""
+
+    model_config = ConfigDict(frozen=True)
+
+    start: datetime
+    end: datetime
+    target_soc: int = Field(ge=0, le=100)
+
+
 class ChargingPlan(BaseModel):
     """Decision output produced by the schedule planner for a single optimization cycle."""
 
@@ -302,10 +319,15 @@ class ChargingPlan(BaseModel):
     solar_sufficient: bool
     expected_pv_kwh: float = Field(ge=0.0)
     grid_deficit_kwh: float = Field(default=0.0, ge=0.0)
+    predicted_optimized_cost_pln: float = 0.0
+    predicted_baseline_cost_pln: float = 0.0
+    predicted_savings_pln: float = 0.0
+    horizon_hours: float = Field(default=0.0, ge=0.0)
     ev_actively_charging: list[str] = Field(default_factory=list)
     blocked_ev_hours: list[datetime] = Field(default_factory=list)
     ev_recommendations: list[EvChargeRecommendation] = Field(default_factory=list)
     target_tou_slots: list[TouSlot] = Field(default_factory=list)
+    planned_windows: list[PlannedWindow] = Field(default_factory=list)
     rationale: str = ""
 
     @field_validator("generated_at")

@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     battery_target_soc: int = Field(default=95, ge=10, le=100)
     battery_min_soc: int = Field(default=20, ge=5, le=90)
     battery_max_charge_kw: float = Field(default=5.0, gt=0)
+    battery_round_trip_efficiency: float = Field(default=0.90, gt=0.5, le=1.0)
+    min_replan_savings_pln: float = Field(default=1.0, ge=0.0)
     typical_daily_usage_kwh: float = Field(default=12.0, gt=0)
     usage_buffer_pct: float = Field(default=10.0, ge=0.0, le=100.0)
 
@@ -85,9 +87,11 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_dir: Path = Path("logs")
     state_file: Path = Path("data/state.json")
+    usage_history_file: Path | None = None
     cardata_tokens_file: Path = Path("data/cardata_tokens.json")
     alert_cooldown_hours: float = Field(default=12.0, ge=0.0)
     max_missed_ev_renotifications: int = Field(default=3, ge=0, le=20)
+    notify_all_tou_writes: bool = False
     api_max_retries: int = Field(default=3, ge=0, le=10)
     api_retry_backoff_seconds: float = Field(default=2.0, ge=0.0, le=60.0)
 
@@ -117,6 +121,7 @@ class Settings(BaseSettings):
         "smtp_password",
         "smtp_from_email",
         "smtp_to_email",
+        "usage_history_file",
         mode="before",
     )
     @classmethod
@@ -163,6 +168,12 @@ class Settings(BaseSettings):
             if val is None:
                 missing.append(env_name)
         return missing
+
+    def resolved_usage_history_file(self) -> Path:
+        """Return explicit `usage_history_file` or default beside `state_file`."""
+        if self.usage_history_file is not None:
+            return self.usage_history_file
+        return self.state_file.parent / "usage_history.json"
 
 
 def load_settings(env_file: str | Path | None = ".env") -> Settings:

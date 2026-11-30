@@ -65,6 +65,20 @@ def build_cycle_email(
             f"24h Expected PV:    {plan.expected_pv_kwh:.2f} kWh "
             f"(solar_sufficient={plan.solar_sufficient})",
             f"Grid Deficit:       {plan.grid_deficit_kwh:.2f} kWh",
+        ]
+    )
+    if (
+        plan.horizon_hours > 0.0
+        or plan.predicted_baseline_cost_pln > 0.0
+        or plan.predicted_optimized_cost_pln > 0.0
+    ):
+        body_lines.append(
+            f"Est. Horizon Cost:  {plan.predicted_optimized_cost_pln:.2f} PLN "
+            f"(vs. {plan.predicted_baseline_cost_pln:.2f} PLN grid-OFF -> "
+            f"savings {plan.predicted_savings_pln:+.2f} PLN)"
+        )
+    body_lines.extend(
+        [
             f"Active EV Charging: {', '.join(plan.ev_actively_charging) or 'none'}",
             "",
         ]

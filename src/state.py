@@ -20,6 +20,14 @@ class TouSlotRecord(BaseModel):
     grid_charge: bool
 
 
+class PlannedWindowRecord(BaseModel):
+    """Persisted timestamped grid-charging window across the planned horizon."""
+
+    start: datetime
+    end: datetime
+    target_soc: int = Field(ge=0, le=100)
+
+
 class VehicleAlertRecord(BaseModel):
     """Tracks the last charging recommendation, missed-window count, and postponement."""
 
@@ -44,6 +52,7 @@ class AppState(BaseModel):
     deye_plan_horizon_end: datetime | None = None
     deye_plan_solar_sufficient: bool | None = None
     deye_plan_ev_constraints: dict[str, str] = Field(default_factory=dict)
+    deye_planned_windows: list[PlannedWindowRecord] = Field(default_factory=list)
     last_error_notified_at: datetime | None = None
     vehicle_alerts: dict[str, VehicleAlertRecord] = Field(default_factory=dict)
 
