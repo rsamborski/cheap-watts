@@ -62,3 +62,4 @@ Track progress across implementation phases. Update checkboxes as tasks are comp
 - [F001: Vacation Mode](features/F001-vacation-mode.md)
 - [F002: Historical Usage Analysis](features/F002-historical-usage-analysis.md)
 - [F003: EV Home Presence, Postponement & Missed-Window Re-Notification](features/F003-missed-ev-window-renotification.md)
+- [F004: Optimization Cost & Savings Reporting](features/F004-optimization-savings-reporting.md)
