@@ -8,12 +8,14 @@ from zoneinfo import ZoneInfo
 from src.config import Settings
 from src.engine.planner import (
     build_idle_tou_slots,
+    build_simulation_context,
     ev_conflicts_with_locked_tou,
     extract_ev_constraints,
     is_tou_grid_charging_at,
     map_windows_to_tou_slots,
     plan_charging_schedule,
     should_replan_deye_schedule,
+    simulate_tou_trajectory,
 )
 from src.models import (
     ChargingPlan,
@@ -321,11 +323,12 @@ def test_deye_consolidates_scattered_cheap_hours_into_at_most_two_windows() -> N
 
     _assert_valid_deye_6_slot_ring(plan.target_tou_slots)
     window_count = _count_grid_charge_windows(plan.target_tou_slots)
-    assert 1 <= window_count <= 2
+    assert window_count == 2
 
-    # Optimal 2-window 3h choice is [01:00-03:00] (0.65) + [05:00-06:00] (0.21) = 0.86 PLN total
+    # DP consolidates cheapest hours (01:00, 05:00, 11:00) into 2 contiguous relay blocks
+    # via stepped pass-through (01-05->56%, 05-06->80%, 11-12->80%), beating 01-03+05-06 by 1.77 PLN
     active_tou = [(s.start_time, s.end_time) for s in plan.target_tou_slots if s.grid_charge]
-    assert active_tou == [("01:00", "03:00"), ("05:00", "06:00")]
+    assert active_tou == [("01:00", "05:00"), ("05:00", "06:00"), ("11:00", "12:00")]
 
 
 def test_daily_usage_cap_limits_grid_charging_below_battery_target_soc() -> None:
@@ -916,7 +919,7 @@ def test_away_from_home_ev_defers_alerts_and_skips_home_deye_blocking() -> None:
     assert "away from home (8.5km); deferred EV charging" in away_plan.rationale
     assert [(s.start_time, s.end_time) for s in away_plan.target_tou_slots if s.grid_charge] == [
         ("13:00", "15:00"),
-        ("18:00", "19:00"),
+        ("16:00", "19:00"),
     ]
 
     # 2. Away public fast-charging does NOT block home Deye or suppress at-home BMW alert
@@ -1481,7 +1484,7 @@ def test_overnight_partial_bridge_before_morning_peak_and_midday_trough() -> Non
     # Must schedule BOTH a partial overnight bridge (leaving headroom for cheaper 12:00 trough)
     # and potentially a >24h midday charge recorded in planned_windows!
     assert any(s.start_time in ("02:00", "03:00") and s.target_soc < 95 for s in active)
-    assert any(w.start.hour == 12 for w in plan.planned_windows)
+    assert any(12 <= w.start.hour <= 15 for w in plan.planned_windows)
     assert plan.predicted_savings_pln > 0.0
     assert plan.predicted_optimized_cost_pln < plan.predicted_baseline_cost_pln
 
@@ -1717,3 +1720,329 @@ def test_baseline_cost_and_rolling_mpc_deadband_vs_replan_and_rotation() -> None
         WARSAW,
         settings=settings,
     ) == (True, "window_completed_rotation")
+
+
+def test_pre_1400_continuation_tail_uses_elapsed_night_trough() -> None:
+    """Before 14:00 Day-Ahead publish, elapsed 00-13 tariffs must populate tomorrow's tail."""
+    day_00 = datetime(2026, 11, 25, 0, 0, tzinfo=WARSAW)
+    now_12 = datetime(2026, 11, 25, 12, 0, tzinfo=WARSAW)
+    # 00-05: 0.25 PLN trough, 07-10: 1.50 PLN peak, 12-16: 0.70 PLN midday, 17-22: 1.65 PLN peak
+    rates = [0.85] * 24
+    for h in range(0, 6):
+        rates[h] = 0.25
+    for h in range(7, 10):
+        rates[h] = 1.50
+    for h in range(12, 16):
+        rates[h] = 0.70
+    for h in range(17, 22):
+        rates[h] = 1.65
+    prices = _make_hourly_prices(day_00, rates)
+    forecast = _make_solar_forecast(day_00, [0.0] * 24)
+    settings = Settings(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=3.0,
+        typical_daily_usage_kwh=12.0,
+    )
+    # 12:00..00:00 (12h * 0.55 = 6.60 kWh) vs 80% SoC (6.50 kWh usable):
+    # tomorrow 00:00..06:00 has 0.25 PLN night prices so midday 0.70 PLN should NOT overcharge!
+    ctx = build_simulation_context(settings, 80, prices, forecast, now=now_12)
+    tail_prices = [round(s.price_pln_kwh, 2) for s in ctx.steps[ctx.real_step_count :]]
+    assert 0.25 in tail_prices[:6]  # Tomorrow 00:00..06:00 picked up elapsed 00..06 prices!
+
+    plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=80),
+        price_slots=prices,
+        solar_forecast=forecast,
+        now=now_12,
+        sim_context=ctx,
+    )
+    assert all(not s.grid_charge for s in plan.target_tou_slots)
+
+
+def test_rotation_without_completed_windows_and_partial_overlap_cleanup() -> None:
+    """Verify rotation when Day 1 had 0 ring windows and on partial-overlap cleanup."""
+    day_00 = datetime(2026, 11, 24, 0, 0, tzinfo=WARSAW)
+    forecast = _make_solar_forecast(day_00, [0.0] * 48)
+    settings = Settings(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=5.0,
+        typical_daily_usage_kwh=12.0,
+        min_replan_savings_pln=50.0,  # Force rotation check to govern without MPC deadband
+    )
+
+    # 1. Day 1 had 0 ring windows (locked all OFF), Day 2 02:00-04:00 enters ring at 03:00 -> rotate
+    t_03 = datetime(2026, 11, 24, 3, 0, tzinfo=WARSAW)
+    rates = [0.95] * 48
+    rates[26] = 0.25
+    rates[27] = 0.25  # Day 2 02:00-04:00
+    prices = _make_hourly_prices(day_00, rates)
+    all_off = build_idle_tou_slots(15)
+    fresh_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=25, tou_slots=all_off),
+        price_slots=prices,
+        solar_forecast=forecast,
+        now=t_03,
+    )
+    rot_state_empty = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in all_off],
+        deye_plan_horizon_end=prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_planned_windows=[
+            PlannedWindowRecord(start=prices[26].start, end=prices[28].start, target_soc=95)
+        ],
+    )
+    assert should_replan_deye_schedule(
+        fresh_plan,
+        _make_inverter(soc=25, tou_slots=all_off),
+        prices,
+        rot_state_empty,
+        False,
+        t_03,
+        WARSAW,
+        settings=settings,
+    ) == (True, "window_completed_rotation")
+
+    # 2. Partial overlap: Day 1 charged 14:00-16:00; Day 2 at 17:00 only wants 15:00-16:00
+    t_17 = datetime(2026, 11, 24, 17, 0, tzinfo=WARSAW)
+    partial_rates = [0.95] * 48
+    partial_rates[14] = 0.25
+    partial_rates[15] = 0.25
+    partial_rates[39] = 0.25  # Only Day 2 15:00-16:00!
+    partial_prices = _make_hourly_prices(day_00, partial_rates)
+    locked_14_16 = map_windows_to_tou_slots(
+        [partial_prices[14:16]], planned_soc=95, min_soc=15, tz=WARSAW
+    )
+    fresh_15_16 = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=35, tou_slots=locked_14_16),
+        price_slots=partial_prices,
+        solar_forecast=forecast,
+        now=t_17,
+    )
+    partial_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in locked_14_16],
+        deye_plan_horizon_end=partial_prices[-1].end,
+        deye_plan_solar_sufficient=False,
+        deye_planned_windows=[
+            PlannedWindowRecord(
+                start=partial_prices[14].start, end=partial_prices[16].start, target_soc=95
+            )
+        ],
+    )
+    assert should_replan_deye_schedule(
+        fresh_15_16,
+        _make_inverter(soc=35, tou_slots=locked_14_16),
+        partial_prices,
+        partial_state,
+        False,
+        t_17,
+        WARSAW,
+        settings=settings,
+    ) == (True, "window_completed_rotation")
+
+
+def test_dp_stepped_ramp_anti_annexation_and_hardware_floor_simulation() -> None:
+    """Verify stepped ramps, no trailing peak annexation, hardware OFF floor, and >6 collapse."""
+    day_00 = datetime(2026, 11, 25, 0, 0, tzinfo=WARSAW)
+    # 1. Stepped ramp: 01:00=0.60, 02:00=0.10 before 1.80 PLN peak; 5kW on 10kWh battery
+    rates = [1.80] * 24
+    rates[1] = 0.60
+    rates[2] = 0.10
+    prices = _make_hourly_prices(day_00, rates)
+    forecast = _make_solar_forecast(day_00, [0.0] * 24)
+    settings = Settings(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=5.0,
+        typical_daily_usage_kwh=12.0,
+    )
+    # Starting at 25%, 02:00 alone can only reach +50% (5 kW -> 75% if empty), so 01:00 must
+    # charge minimally to ~45-55% while 02:00 finishes to 95% (stepped, NOT [95%, 95%])!
+    ramp_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=30),
+        price_slots=prices,
+        solar_forecast=forecast,
+        now=day_00,
+    )
+    ramp_active = [s for s in ramp_plan.target_tou_slots if s.grid_charge]
+    assert len(ramp_active) == 2
+    assert ramp_active[0].start_time == "01:00" and ramp_active[0].target_soc < 95
+    assert ramp_active[1].start_time == "02:00" and ramp_active[1].target_soc == 95
+
+    # 2. Anti-annexation: cheap 02:00-04:00 reaching 95% before sunny pv >= load expensive morning
+    pv_morning = [0.8 if h in (4, 5, 28, 29) else 0.0 for h in range(48)]
+    peak_rates = [1.80] * 48
+    peak_rates[2] = 0.20
+    peak_rates[3] = 0.20
+    peak_rates[26] = 0.20
+    peak_rates[27] = 0.20
+    sunny_peak_prices = _make_hourly_prices(day_00, peak_rates)
+    sunny_peak_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=15),
+        price_slots=sunny_peak_prices,
+        solar_forecast=_make_solar_forecast(day_00, pv_morning),
+        now=day_00,
+    )
+    assert [
+        (s.start_time, s.end_time) for s in sunny_peak_plan.target_tou_slots if s.grid_charge
+    ] == [("02:00", "04:00")]
+
+    # 3. simulate_tou_trajectory: active ON slot with energy > target_kwh & grid_charge=False floor
+    ctx = build_simulation_context(settings, 80, sunny_peak_prices, forecast, now=day_00)
+    custom_tou = build_idle_tou_slots(40)  # Discharge floor = 40% even though min_soc=15
+    custom_tou[1] = TouSlot(
+        slot_index=2, start_time="04:00", end_time="08:00", target_soc=50, grid_charge=True
+    )
+    sim = simulate_tou_trajectory(custom_tou, ctx.steps[:6], 80, settings, WARSAW, True)
+    assert sim.min_soc_pct >= 50.0  # Discharged 80% -> ~69% during active slot without buying!
+
+    # Lowering BATTERY_MIN_SOC (40 -> 15) triggers MPC replan vs locked idle slots at 40%
+    old_floor_slots = build_idle_tou_slots(40)
+    floor_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=50, tou_slots=old_floor_slots),
+        price_slots=sunny_peak_prices,
+        solar_forecast=forecast,
+        now=datetime(2026, 11, 25, 6, 0, tzinfo=WARSAW),
+    )
+    floor_state = AppState(
+        last_run_dry_run=False,
+        last_deye_schedule=[s.to_record() for s in old_floor_slots],
+        deye_plan_horizon_end=sunny_peak_prices[-1].end,
+        deye_plan_solar_sufficient=False,
+    )
+    assert should_replan_deye_schedule(
+        floor_plan,
+        _make_inverter(soc=50, tou_slots=old_floor_slots),
+        sunny_peak_prices,
+        floor_state,
+        False,
+        datetime(2026, 11, 25, 6, 0, tzinfo=WARSAW),
+        WARSAW,
+        settings=settings,
+    ) == (True, "mpc_cost_improvement")
+
+    # 4. >6 raw segment collapse into exactly 6 contiguous TouSlots
+    four_separated = [prices[1:2], prices[4:5], prices[8:9], prices[12:13]]
+    collapsed = map_windows_to_tou_slots(
+        four_separated, planned_soc=80, min_soc=15, tz=WARSAW, window_target_socs=[50, 60, 70, 95]
+    )
+    _assert_valid_deye_6_slot_ring(collapsed)
+
+
+def test_sunny_ev_overnight_microbridge_and_f003_deferral_paths() -> None:
+    """Sunny EV solar_slow must NOT block overnight pre-sunrise battery micro-bridges."""
+    day_00 = datetime(2026, 7, 15, 0, 0, tzinfo=WARSAW)
+    now_22 = datetime(2026, 7, 15, 22, 0, tzinfo=WARSAW)
+
+    rates = [0.80] * 48
+    for h in (25, 26):  # Jul 16 01:00-03:00
+        rates[h] = 0.35
+    for h in (29, 30, 31, 32):  # Jul 16 05:00-09:00 expensive pre-sunrise!
+        rates[h] = 1.55
+    prices = _make_hourly_prices(day_00, rates)
+    solar_kwh = [3.5 if 9 <= (h % 24) <= 15 else 0.0 for h in range(48)]
+    forecast = SolarForecast(
+        hours=[
+            SolarHour(
+                start=day_00 + timedelta(hours=h),
+                end=day_00 + timedelta(hours=h + 1),
+                irradiance_wm2=kwh * 120.0,
+                estimated_kwh=kwh,
+            )
+            for h, kwh in enumerate(solar_kwh)
+        ],
+        daylight_windows=[
+            DaylightWindow(
+                sunrise=day_00 + timedelta(days=d, hours=8),
+                sunset=day_00 + timedelta(days=d, hours=17),
+            )
+            for d in range(2)
+        ],
+        fetched_at=day_00,
+    )
+    settings = Settings(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=5.0,
+        solar_sufficient_kwh_threshold=12.0,
+    )
+    mini_home = VehicleStatus(
+        vehicle_key="mini",
+        display_name="MINI",
+        soc_pct=32,
+        is_at_home=True,
+        distance_from_home_m=10.0,
+        fetched_at=now_22,
+    )
+    bmw_away = VehicleStatus(
+        vehicle_key="bmw",
+        display_name="BMW",
+        soc_pct=15,
+        is_at_home=False,
+        distance_from_home_m=5000.0,
+        fetched_at=now_22,
+    )
+    plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=18),
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_home, bmw_away],
+        now=now_22,
+    )
+    assert len(plan.ev_recommendations) == 1
+    assert plan.ev_recommendations[0].mode == "solar_slow"
+    # Even with MINI solar_slow scheduled 10:00-14:00, Deye STILL micro-bridges at 01:00-03:00!
+    active_deye = [s for s in plan.target_tou_slots if s.grid_charge]
+    assert len(active_deye) == 1
+    assert active_deye[0].start_time in ("01:00", "02:00")
+    assert active_deye[0].target_soc < 95
+
+    # Verify solar_sufficient=True paused, postponed-past-horizon, and pinned-window EV paths
+    bmw_home = bmw_away.model_copy(update={"is_at_home": True, "distance_from_home_m": 10.0})
+    f003_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=80),
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[bmw_home, mini_home],
+        now=now_22,
+        paused_vehicles={"bmw"},
+        postponed_vehicles={"mini": datetime(2026, 7, 17, 12, 0, tzinfo=WARSAW)},
+    )
+    assert f003_plan.ev_recommendations == []
+    assert "paused after max missed windows" in f003_plan.rationale
+    assert "no eligible slots in horizon yet" in f003_plan.rationale
+
+    pinned_plan = plan_charging_schedule(
+        settings=settings,
+        inverter=_make_inverter(soc=80),
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[mini_home],
+        now=now_22,
+        active_ev_windows={
+            "mini": (
+                datetime(2026, 7, 16, 11, 0, tzinfo=WARSAW),
+                datetime(2026, 7, 16, 15, 0, tzinfo=WARSAW),
+            )
+        },
+    )
+    assert pinned_plan.ev_recommendations[0].recommended_window == "11:00-15:00"

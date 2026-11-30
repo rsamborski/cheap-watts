@@ -582,6 +582,8 @@ def test_solarman_energy_registers_and_cloud_optional_counters() -> None:
             {"key": "DailyPvProduction", "value": "12.1"},
             {"key": "DailyEnergyBought", "value": "3.2"},
             {"key": "DailyEnergySold", "value": "0.5"},
+            {"key": "DailyBatteryCharge", "value": "4.1"},
+            {"key": "DailyBatteryDischarge", "value": "2.9"},
         ],
     }
     tou_payload = {"success": True, "touAction": "ON", "timeUseSettingItems": []}
@@ -603,3 +605,5 @@ def test_solarman_energy_registers_and_cloud_optional_counters() -> None:
     assert cloud_status.today_pv_kwh == pytest.approx(12.1)
     assert cloud_status.today_grid_buy_kwh == pytest.approx(3.2)
     assert cloud_status.today_grid_sell_kwh == pytest.approx(0.5)
+    assert cloud_status.today_battery_charge_kwh == pytest.approx(4.1)
+    assert cloud_status.today_battery_discharge_kwh == pytest.approx(2.9)

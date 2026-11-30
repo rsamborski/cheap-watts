@@ -150,7 +150,7 @@ uv run cheap-watts postpone -v mini --clear
 | `USAGE_BUFFER_PCT` | `10.0` | Safety buffer (%) added to predicted household usage for unexpected loads. |
 | `USAGE_HISTORY_FILE` | `""` (`<state_dir>/usage_history.json`) | Optional override path for persisted 30-min telemetry and weekday/weekend load profiles. |
 | `NOTIFY_ALL_TOU_WRITES` | `false` | Set `true` (or pass `--notify-all-writes`) to email on every effective TOU change (including intra-day MPC updates). |
-| `SOLAR_SUFFICIENT_KWH_THRESHOLD` | `12.0` | 24h PV kWh threshold at/above which Deye grid-charging is disabled. |
+| `SOLAR_SUFFICIENT_KWH_THRESHOLD` | `12.0` | 24h PV kWh threshold selecting `solar_slow` vs. `grid_cheap` EV charging and tracking solar regime transitions (home battery grid-charging is evaluated holistically via trajectory simulation). |
 | `BMW_SOC_THRESHOLD` / `MINI_SOC_THRESHOLD` | `20` / `40` | EV SoC (%) thresholds triggering charging recommendations. |
 | `EV_SLOW_CHARGE_AMPS` | `8` | Recommended slow-charge current (`6–16A`) during sunny PV windows. |
 | `EV_MAX_CHARGE_KW` | `11.0` | Expected EV grid charge power (kW) used when jointly minimizing EV + post-EV Deye costs. |

@@ -24,7 +24,8 @@ _MIN_INTERVAL_HOURS = 0.15
 _MAX_INTERVAL_HOURS = 1.5
 
 _LOG_STATUS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*event=deye_local_status_fetched\b(.*)$"
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\s+([A-Z]{2,5}))?"
+    r".*event=deye_(?:local_)?status_fetched\b(.*)$"
 )
 _BAT_SOC_RE = re.compile(r"\bbattery_soc=(\d+)")
 _PV_W_RE = re.compile(r"\bpv_power_w=([\d.]+)")
@@ -45,6 +46,9 @@ class TelemetrySample(BaseModel):
     today_load_kwh: float | None = None
     today_pv_kwh: float | None = None
     today_grid_buy_kwh: float | None = None
+    today_grid_sell_kwh: float | None = None
+    today_battery_charge_kwh: float | None = None
+    today_battery_discharge_kwh: float | None = None
     price_pln_kwh: float | None = None
     ev_charging_at_home: bool = False
     tou_grid_charging: bool = False
@@ -102,7 +106,7 @@ def derive_interval_metrics(
     min_soc: int,
 ) -> tuple[float | None, float | None]:
     """Derive `(household_load_kwh, grid_import_kwh)` between two telemetry snapshots."""
-    dt_hours = (curr.timestamp - prev.timestamp).total_seconds() / 3600.0
+    dt_hours = (curr.timestamp.timestamp() - prev.timestamp.timestamp()) / 3600.0
     if not (_MIN_INTERVAL_HOURS <= dt_hours <= _MAX_INTERVAL_HOURS):
         return None, None
 
@@ -125,12 +129,14 @@ def derive_interval_metrics(
         return None, grid_import_kwh
 
     raw_load_kwh: float | None = None
+    counter_or_soc_sourced = False
     if (
         prev.total_load_kwh is not None
         and curr.total_load_kwh is not None
         and curr.total_load_kwh >= prev.total_load_kwh
     ):
         raw_load_kwh = curr.total_load_kwh - prev.total_load_kwh
+        counter_or_soc_sourced = True
     elif (
         prev.today_load_kwh is not None
         and curr.today_load_kwh is not None
@@ -138,6 +144,7 @@ def derive_interval_metrics(
         and curr.today_load_kwh >= prev.today_load_kwh
     ):
         raw_load_kwh = curr.today_load_kwh - prev.today_load_kwh
+        counter_or_soc_sourced = True
     elif prev.load_power_w > 0.0 or curr.load_power_w > 0.0:
         raw_load_kwh = 0.5 * (prev.load_power_w + curr.load_power_w) / 1000.0 * dt_hours
     elif (
@@ -150,12 +157,15 @@ def derive_interval_metrics(
         delta_bat_kwh = ((prev.battery_soc - curr.battery_soc) / 100.0) * capacity_kwh
         pv_kwh = 0.5 * (prev.pv_power_w + curr.pv_power_w) / 1000.0 * dt_hours
         raw_load_kwh = delta_bat_kwh + pv_kwh
+        counter_or_soc_sourced = True
 
     if raw_load_kwh is None:
         return None, grid_import_kwh
 
     kw = raw_load_kwh / dt_hours
-    if kw < _MIN_PLAUSIBLE_KW or kw > _MAX_PLAUSIBLE_KW:
+    # Preserve 0.0 kWh cumulative/daily counter deltas to avoid 0.1 kWh quantization bias
+    min_plausible = 0.0 if counter_or_soc_sourced else _MIN_PLAUSIBLE_KW
+    if kw < min_plausible or kw > _MAX_PLAUSIBLE_KW:
         return None, grid_import_kwh
     return round(raw_load_kwh, 4), grid_import_kwh
 
@@ -200,13 +210,18 @@ def record_telemetry_sample(
         today_load_kwh=inverter.today_load_kwh,
         today_pv_kwh=inverter.today_pv_kwh,
         today_grid_buy_kwh=inverter.today_grid_buy_kwh,
+        today_grid_sell_kwh=inverter.today_grid_sell_kwh,
+        today_battery_charge_kwh=inverter.today_battery_charge_kwh,
+        today_battery_discharge_kwh=inverter.today_battery_discharge_kwh,
         price_pln_kwh=price_pln_kwh,
         ev_charging_at_home=ev_charging_at_home,
         tou_grid_charging=tou_grid_charging,
     )
     if profile.recent_samples:
         prev = profile.recent_samples[-1]
-        if sample.timestamp <= prev.timestamp:
+        prev_ts = prev.timestamp.timestamp()
+        curr_ts = sample.timestamp.timestamp()
+        if curr_ts <= prev_ts:
             return prev
         load_kwh, grid_import_kwh = derive_interval_metrics(
             prev=prev,
@@ -218,14 +233,24 @@ def record_telemetry_sample(
         sample.derived_load_kwh = load_kwh
         sample.derived_grid_import_kwh = grid_import_kwh
         if load_kwh is not None:
-            dt_hours = (sample.timestamp - prev.timestamp).total_seconds() / 3600.0
-            mid_ts = prev.timestamp + (sample.timestamp - prev.timestamp) / 2
-            _update_ewma_bucket(profile, mid_ts.astimezone(tz), load_kwh / dt_hours)
+            dt_hours = (curr_ts - prev_ts) / 3600.0
+            mid_ts = datetime.fromtimestamp(0.5 * (prev_ts + curr_ts), tz=tz)
+            _update_ewma_bucket(profile, mid_ts, load_kwh / dt_hours)
 
     profile.recent_samples.append(sample)
     if len(profile.recent_samples) > _MAX_RETAINED_SAMPLES:
         profile.recent_samples = profile.recent_samples[-_MAX_RETAINED_SAMPLES:]
     return sample
+
+
+def _parse_log_timestamp(ts_str: str, tz_abbr: str | None, tz: ZoneInfo) -> datetime:
+    """Parse log timestamp string in `tz`, using `%Z` abbreviation to disambiguate DST fall-back."""
+    naive = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+    dt0 = naive.replace(tzinfo=tz, fold=0)
+    dt1 = naive.replace(tzinfo=tz, fold=1)
+    if tz_abbr and dt1.tzname() == tz_abbr and dt0.tzname() != tz_abbr:
+        return dt1
+    return dt0
 
 
 def bootstrap_from_log_file(
@@ -235,19 +260,31 @@ def bootstrap_from_log_file(
     min_soc: int,
     tz: ZoneInfo,
 ) -> int:
-    """Seed weekday/weekend hourly load profile once from historical `cheap-watts.log`."""
+    """Seed weekday/weekend hourly load profile once from historical `cheap-watts.log*` files."""
     if profile.bootstrapped_from_logs:
         return 0
     profile.bootstrapped_from_logs = True
-    if not log_path.exists():
+
+    candidate_paths: list[Path] = [
+        log_path.with_name(f"{log_path.name}.{idx}")
+        for idx in range(5, 0, -1)
+        if log_path.with_name(f"{log_path.name}.{idx}").exists()
+    ]
+    if log_path.exists():
+        candidate_paths.append(log_path)
+    if not candidate_paths:
+        return 0
+
+    lines: list[str] = []
+    for candidate in candidate_paths:
+        try:
+            lines.extend(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+    if not lines:
         return 0
 
     parsed: list[TelemetrySample] = []
-    try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return 0
-
     for line in lines:
         if parsed:
             if "Active EV charging" in line:
@@ -258,8 +295,8 @@ def bootstrap_from_log_file(
         match = _LOG_STATUS_RE.match(line)
         if not match:
             continue
-        ts = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz)
-        tail = match.group(2)
+        ts = _parse_log_timestamp(match.group(1), match.group(2), tz)
+        tail = match.group(3)
         soc_m = _BAT_SOC_RE.search(tail)
         pv_m = _PV_W_RE.search(tail)
         if not soc_m or not pv_m:
@@ -278,7 +315,9 @@ def bootstrap_from_log_file(
 
     bootstrapped_count = 0
     for prev, curr in zip(parsed, parsed[1:], strict=False):
-        dt_h = (curr.timestamp - prev.timestamp).total_seconds() / 3600.0
+        prev_ts = prev.timestamp.timestamp()
+        curr_ts = curr.timestamp.timestamp()
+        dt_h = (curr_ts - prev_ts) / 3600.0
         if not (0.35 <= dt_h <= 0.75):
             continue
         load_kwh, _ = derive_interval_metrics(
@@ -290,7 +329,7 @@ def bootstrap_from_log_file(
         )
         if load_kwh is None:
             continue
-        mid_local = (prev.timestamp + (curr.timestamp - prev.timestamp) / 2).astimezone(tz)
+        mid_local = datetime.fromtimestamp(0.5 * (prev_ts + curr_ts), tz=tz)
         _update_ewma_bucket(profile, mid_local, load_kwh / dt_h)
         bootstrapped_count += 1
 
@@ -339,19 +378,22 @@ def _recent_load_trend_ratio(
 ) -> float | None:
     if len(profile.recent_samples) < 2:
         return None
-    cutoff = now_dt - timedelta(hours=2)
+    cutoff_ts = (now_dt - timedelta(hours=2)).timestamp()
+    now_ts = now_dt.timestamp()
     actual_kwh = 0.0
     expected_kwh = 0.0
     used_intervals = 0
     for prev, curr in zip(profile.recent_samples, profile.recent_samples[1:], strict=False):
-        if curr.timestamp > now_dt or curr.timestamp <= cutoff:
+        prev_ts = prev.timestamp.timestamp()
+        curr_ts = curr.timestamp.timestamp()
+        if curr_ts > now_ts or curr_ts <= cutoff_ts:
             continue
         if curr.derived_load_kwh is None or prev.ev_charging_at_home or curr.ev_charging_at_home:
             continue
-        dt_h = (curr.timestamp - prev.timestamp).total_seconds() / 3600.0
+        dt_h = (curr_ts - prev_ts) / 3600.0
         if not (_MIN_INTERVAL_HOURS <= dt_h <= _MAX_INTERVAL_HOURS):
             continue
-        mid_local = (prev.timestamp + (curr.timestamp - prev.timestamp) / 2).astimezone(tz)
+        mid_local = datetime.fromtimestamp(0.5 * (prev_ts + curr_ts), tz=tz)
         actual_kwh += curr.derived_load_kwh
         expected_kwh += _base_hourly_kw(profile, mid_local, flat_kw) * dt_h
         used_intervals += 1

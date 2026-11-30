@@ -416,7 +416,8 @@ def test_sticky_daily_plan_prevents_mid_charge_overwrite_until_new_tariffs_or_ev
     assert tou_regs[2:8] == saved_boundaries
     assert tou_regs[26:32] == saved_flags
 
-    # 3. Tue 01:05 CET (SoC 75%, gap between windows): STILL locked -> 0 writes, 0 emails!
+    # 3. Tue 01:05 CET (SoC 75%, gap after 22:00-01:00): cleans up expired 00:00-01:00 slot
+    # via silent window_completed_rotation (keeps 05:00-06:00, 0 extra emails!)
     hw_state["soc"] = 75
     assert (
         execute_run(
@@ -430,8 +431,10 @@ def test_sticky_daily_plan_prevents_mid_charge_overwrite_until_new_tariffs_or_ev
         == 0
     )
     _clear_app_loggers()
-    assert len(modbus_writes) == 2
+    assert len(modbus_writes) == 4
     assert len(sent_emails) == 1
+    assert tou_regs[26] == 0  # 00:00-05:00 grid_charge OFF
+    assert 500 in tou_regs[2:8]
 
     # 4. Tue 14:30 CET: Wed Day-Ahead prices arrive -> replan writes new horizon & sends email!
     hw_state["soc"] = 20
@@ -448,7 +451,7 @@ def test_sticky_daily_plan_prevents_mid_charge_overwrite_until_new_tariffs_or_ev
         == 0
     )
     _clear_app_loggers()
-    assert len(modbus_writes) == 4
+    assert len(modbus_writes) == 6
     assert len(sent_emails) == 2
 
     # 5. Tue 22:30 CET: BMW actively charging in locked 22:00-01:00 -> immediate EV override!
@@ -465,7 +468,7 @@ def test_sticky_daily_plan_prevents_mid_charge_overwrite_until_new_tariffs_or_ev
         == 0
     )
     _clear_app_loggers()
-    assert len(modbus_writes) == 6
+    assert len(modbus_writes) == 8
     assert len(sent_emails) == 3
 
     # Verify status command reports the persisted Deye plan horizon cleanly
@@ -1099,7 +1102,7 @@ def test_overnight_ev_charging_replans_deye_to_cheapest_daytime_hours(
     assert len(sent_emails) == 2
     state_2 = store.load()
     assert [(s.start_time, s.end_time) for s in state_2.last_deye_schedule if s.grid_charge] == [
-        ("12:00", "15:00"),
+        ("12:00", "16:00"),
         ("16:00", "17:00"),
     ]
     assert "mini" in state_2.deye_plan_ev_constraints
@@ -1407,3 +1410,235 @@ def test_execute_run_two_tier_email_and_notify_all_writes_in_dry_run_and_live(
 
     # Usage profile was persisted automatically inside state_file.parent / "usage_history.json"
     assert live_settings.resolved_usage_history_file().exists()
+
+
+def test_execute_run_post24h_rotation_and_ev_constraint_on_replan_false(
+    tmp_path: Path,
+) -> None:
+    """End-to-end: empty-ring -> post-24h rotation & held-plan EV protection across 503 outage."""
+    warsaw = ZoneInfo("Europe/Warsaw")
+    day_00 = datetime(2026, 11, 26, 0, 0, tzinfo=warsaw)
+    t_day1_15 = datetime(2026, 11, 26, 15, 0, tzinfo=warsaw)
+
+    # Day 1 15:00 -> Day 2 15:00: high SoC (90%) survives without charging inside first 24h ring!
+    # Post-24h Day 2 16:00-18:00 (idx 40, 41) has cheap 0.20 PLN charging before Day 2 evening peak.
+    rates = [0.90] * 48
+    for h in range(40, 43):  # Day 2 16:00-19:00 = 0.20 PLN
+        rates[h] = 0.20
+    for h in range(43, 48):  # Day 2 19:00-24:00 = 1.60 PLN
+        rates[h] = 1.60
+    frames = [
+        {
+            "start": (day_00 + timedelta(hours=i)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end": (day_00 + timedelta(hours=i + 1)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "metrics": {"pricing": {"full_price": price}},
+        }
+        for i, price in enumerate(rates)
+    ]
+    pstryk_bytes = json.dumps({"frames": frames, "summary": {}}).encode("utf-8")
+    solar_bytes = json.dumps(
+        {
+            "hourly": {
+                "time": [
+                    (day_00 + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(48)
+                ],
+                "shortwave_radiation": [0.0] * 48,
+            }
+        }
+    ).encode("utf-8")
+
+    bmw_state = {"soc": 55, "503": False}
+
+    def bmw_handler(_req: httpx.Request) -> httpx.Response:
+        if bmw_state["503"]:
+            return httpx.Response(503, text="upstream cardata outage")
+        return httpx.Response(
+            200,
+            json={
+                "telematicData": {
+                    "vehicle.drivetrain.batteryManagement.header": {"value": bmw_state["soc"]},
+                    "vehicle.drivetrain.electricEngine.charging.status": {"value": "NOCHARGING"},
+                    "vehicle.body.chargingPort.status": {"value": "DISCONNECTED"},
+                    "vehicle.drivetrain.electricEngine.charging.timeRemaining": {"value": 0},
+                    "vehicle.cabin.infotainment.navigation.currentLocation.latitude": {
+                        "value": "52.2301"
+                    },
+                    "vehicle.cabin.infotainment.navigation.currentLocation.longitude": {
+                        "value": "21.0101"
+                    },
+                }
+            },
+        )
+
+    tokens_file = tmp_path / "data" / "cardata_tokens.json"
+    CarDataTokenStore(tokens_file).upsert(
+        "bmw",
+        CarDataTokenRecord(
+            access_token=SecretStr("test-api-key"),
+            refresh_token=SecretStr("test-api-key"),
+            expires_at=datetime.now(tz=UTC) + timedelta(hours=72),
+            client_id="example-bmw-client",
+            vin="WBA0000000EXAMPLE1",
+            container_id="CONT0000EXAMPLE1",
+        ),
+    )
+
+    hw_state = {"soc": 90}
+    modbus_writes: list[tuple[int, list[int]]] = []
+    tou_regs = [0] * 32
+    tou_regs[0] = 0xFF
+    for idx, hhmm in enumerate((0, 400, 800, 1200, 1600, 2000)):
+        tou_regs[2 + idx] = hhmm
+        tou_regs[20 + idx] = 15
+
+    class FakeModbus:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def read_holding_registers(self, register_addr: int, quantity: int) -> list[int]:
+            if register_addr == 588:
+                tele = [0] * quantity
+                tele[0] = hw_state["soc"]
+                return tele
+            return list(tou_regs)
+
+        def write_multiple_holding_registers(self, register_addr: int, values: list[int]) -> None:
+            modbus_writes.append((register_addr, list(values)))
+            if register_addr == 146:
+                tou_regs[0] = values[0]
+            elif register_addr == 148:
+                tou_regs[2:8] = list(values)
+            elif register_addr == 166:
+                tou_regs[20 : 20 + len(values)] = list(values)
+
+        def disconnect(self) -> None:
+            pass
+
+    sent_emails: list[EmailMessage] = []
+
+    class FakeSmtp:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def __enter__(self) -> FakeSmtp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def ehlo(self) -> None:
+            pass
+
+        def starttls(self, **_kw: object) -> None:
+            pass
+
+        def login(self, *_a: object) -> None:
+            pass
+
+        def send_message(self, msg: EmailMessage) -> None:
+            sent_emails.append(msg)
+
+    transports = {
+        "pstryk": httpx.MockTransport(lambda _r: httpx.Response(200, content=pstryk_bytes)),
+        "solar": httpx.MockTransport(lambda _r: httpx.Response(200, content=solar_bytes)),
+        "cardata": httpx.MockTransport(bmw_handler),
+    }
+    settings = Settings(
+        _env_file=None,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "data" / "state.json",
+        cardata_tokens_file=tokens_file,
+        pstryk_api_key=SecretStr("test-api-key"),
+        solar_latitude=52.23,
+        solar_longitude=21.01,
+        solar_kwp=5.0,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=5.0,
+        typical_daily_usage_kwh=12.0,
+        min_replan_savings_pln=50.0,  # Force rotation + held-plan paths cleanly
+        deye_modbus_host="192.168.1.50",
+        deye_logger_serial="2700012345",
+        bmw_cardata_client_id="example-bmw-client",
+        smtp_host="smtp.example.com",
+        smtp_from_email="alerts@example.com",
+        smtp_to_email="owner@example.com",
+    )
+    store = StateStore(settings.state_file)
+
+    # 1. Day 1 15:00: high SoC -> all OFF inside 24h ring, post-24h 16:00-19:00 saved in tail
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=t_day1_15,
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    st1 = store.load()
+    assert all(not s.grid_charge for s in st1.last_deye_schedule)
+    assert st1.deye_planned_windows
+
+    # 2. Day 1 15:30 while locked all-OFF: BMW drops to 15% (home) -> replan_deye=False
+    # (no conflict); EV-only email sent with reconciled rationale and persisted constraints!
+    bmw_state["soc"] = 15
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=t_day1_15 + timedelta(minutes=30),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) == 0  # TOU already all-OFF!
+    assert len(sent_emails) == 1
+    assert str(sent_emails[0]["Subject"]) == "cheap-watts: EV charging recommended (BMW)"
+    assert "Held Deye TOU" in sent_emails[0].get_content()
+    st2 = store.load()
+    assert "bmw" in st2.deye_plan_ev_constraints
+
+    # 3. Day 1 16:00: transient CarData 503 outage -> deye_plan_ev_constraints protects BMW!
+    bmw_state["503"] = True
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=t_day1_15 + timedelta(hours=1),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    st3 = store.load()
+    assert "bmw" in st3.deye_plan_ev_constraints
+
+    # 4. Day 1 17:00 (BMW recovered & charged to 80%, completed_windows==[],
+    # post-24h 16-19 enters ring): window_completed_rotation triggers automatically!
+    bmw_state["503"] = False
+    bmw_state["soc"] = 80
+    assert (
+        execute_run(
+            settings,
+            force_dry_run=False,
+            transports=transports,
+            modbus_factory=FakeModbus,
+            smtp_factory=FakeSmtp,
+            now=datetime(2026, 11, 27, 14, 0, tzinfo=warsaw),
+        )
+        == 0
+    )
+    _clear_app_loggers()
+    assert len(modbus_writes) >= 2
+    st4 = store.load()
+    assert any(s.grid_charge for s in st4.last_deye_schedule)

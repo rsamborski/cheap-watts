@@ -31,9 +31,11 @@ from src.clients.solar import SolarArray, SolarForecastClient
 from src.config import Settings, load_settings
 from src.engine.diff import diff_tou_schedules, evaluate_cycle_actions
 from src.engine.planner import (
-    extract_ev_constraints,
+    build_simulation_context,
     is_tou_grid_charging_at,
+    merge_persisted_ev_constraints,
     plan_charging_schedule,
+    reconcile_held_plan,
     should_replan_deye_schedule,
 )
 from src.engine.usage import (
@@ -461,6 +463,14 @@ def execute_run(
                 max_missed_renotifications=settings.max_missed_ev_renotifications,
                 now=current_time,
             )
+            sim_context = build_simulation_context(
+                settings=settings,
+                inverter_soc=inverter_status.battery_soc,
+                price_slots=price_slots,
+                solar_forecast=solar_forecast,
+                usage_profile=usage_profile,
+                now=current_time,
+            )
             fresh_plan = plan_charging_schedule(
                 settings=settings,
                 inverter=inverter_status,
@@ -472,6 +482,7 @@ def execute_run(
                 active_ev_windows=active_ev_windows,
                 paused_vehicles=paused_vehicles,
                 usage_profile=usage_profile,
+                sim_context=sim_context,
             )
             replan_deye, deye_plan_reason = should_replan_deye_schedule(
                 fresh_plan=fresh_plan,
@@ -487,6 +498,7 @@ def execute_run(
                 settings=settings,
                 solar_forecast=solar_forecast,
                 usage_profile=usage_profile,
+                sim_context=sim_context,
             )
             current_price_horizon = max((s.end for s in price_slots), default=None)
             if replan_deye:
@@ -499,14 +511,14 @@ def execute_run(
                     if len(state.last_deye_schedule) == 6
                     else list(inverter_status.tou_slots)
                 )
-                plan = fresh_plan.model_copy(
-                    update={
-                        "target_tou_slots": locked_slots,
-                        "rationale": (
-                            f"{fresh_plan.rationale}; "
-                            f"Deye TOU schedule held ({deye_plan_reason})"
-                        ),
-                    }
+                plan = reconcile_held_plan(
+                    fresh_plan=fresh_plan,
+                    locked_slots=locked_slots,
+                    persisted_windows=state.deye_planned_windows,
+                    deye_plan_reason=deye_plan_reason,
+                    inverter=inverter_status,
+                    settings=settings,
+                    sim_context=sim_context,
                 )
 
             hardware_diff = diff_tou_schedules(
@@ -572,11 +584,16 @@ def execute_run(
                 state.last_deye_schedule = [s.to_record() for s in plan.target_tou_slots]
                 state.deye_plan_horizon_end = current_price_horizon
                 state.deye_plan_solar_sufficient = plan.solar_sufficient
-                state.deye_plan_ev_constraints = extract_ev_constraints(plan)
                 state.deye_planned_windows = [
                     PlannedWindowRecord(start=w.start, end=w.end, target_soc=w.target_soc)
                     for w in plan.planned_windows
                 ]
+            state.deye_plan_ev_constraints = merge_persisted_ev_constraints(
+                prior=state.deye_plan_ev_constraints,
+                fresh_plan=plan,
+                degraded_vehicles=degraded_vehicles,
+                replan_deye=replan_deye,
+            )
 
         email_sent = False
         if decision.should_send_email:

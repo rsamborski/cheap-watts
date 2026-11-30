@@ -154,9 +154,19 @@ def test_derive_interval_metrics_all_four_tiers_and_exclusions() -> None:
     assert load_ev is None
     assert grid_ev == pytest.approx(0.30)
 
-    # Implausible low (<0.02 kW) and high (>8.0 kW) load rates rejected
-    tiny1 = s0.model_copy(update={"timestamp": t1, "total_load_kwh": 1000.002})
-    assert derive_interval_metrics(s0, tiny1, WARSAW, capacity_kwh=10.0, min_soc=15)[0] is None
+    # Low quantized counter delta (e.g. standby load) is retained;
+    # tiny Tier-3 load_power_w is still rejected
+    tiny_counter = s0.model_copy(update={"timestamp": t1, "total_load_kwh": 1000.0})
+    assert derive_interval_metrics(s0, tiny_counter, WARSAW, capacity_kwh=10.0, min_soc=15) == (
+        0.0,
+        0.0,
+    )
+    tiny_power = p0.model_copy(update={"timestamp": t1, "load_power_w": 5.0})
+    p0_low = p0.model_copy(update={"load_power_w": 5.0})
+    assert (
+        derive_interval_metrics(p0_low, tiny_power, WARSAW, capacity_kwh=10.0, min_soc=15)[0]
+        is None
+    )
     spike1 = s0.model_copy(update={"timestamp": t1, "total_load_kwh": 1005.0})
     assert derive_interval_metrics(s0, spike1, WARSAW, capacity_kwh=10.0, min_soc=15)[0] is None
 
@@ -178,16 +188,24 @@ def test_record_samples_weekday_weekend_ewma_cold_start_and_trend_blending() -> 
     ) == pytest.approx(1.0 * 1.10)
     assert predict_load_kwh_between(profile, settings, mon_08, mon_08, mon_08, WARSAW) == 0.0
 
-    # Record 5 weekday morning intervals at ~1.0 kW (08:00..09:00) ending BEFORE Nov 28
+    # Record 8 weekday morning intervals (08:00..09:00 across 8 weekdays ending BEFORE Nov 28)
+    # First 6 average at 1.0 kW; samples #7 & #8 at 1.8 kW trigger steady-state EWMA (count >= 6)
     total_kwh = 100.0
-    for week_offset in range(5):
-        day_base = datetime(2026, 10, 19, 8, 0, tzinfo=WARSAW) + timedelta(weeks=week_offset)
+    weekday_dates = [datetime(2026, 11, d, 8, 0, tzinfo=WARSAW) for d in (2, 3, 4, 5, 6, 9, 10, 11)]
+    for idx_day, day_base in enumerate(weekday_dates):
+        step_kwh = 0.50 if idx_day < 6 else 0.90  # 1.0 kW then 1.8 kW for EWMA step
         for step in (0, 1):
             ts = day_base + timedelta(minutes=30 * step)
-            total_kwh += 0.50  # 1.0 kW during 30m step
+            total_kwh += step_kwh
             inv = _make_inverter(soc=70, total_load_kwh=total_kwh, now=ts)
-            record_telemetry_sample(
-                profile, inv, ts, WARSAW, capacity_kwh=10.0, min_soc=15, price_pln_kwh=0.80
+            sample = record_telemetry_sample(
+                profile,
+                inv,
+                ts,
+                WARSAW,
+                capacity_kwh=10.0,
+                min_soc=15,
+                price_pln_kwh=0.80,
             )
         # Out-of-order/duplicate timestamp ignored gracefully
         dup = record_telemetry_sample(
@@ -195,8 +213,17 @@ def test_record_samples_weekday_weekend_ewma_cold_start_and_trend_blending() -> 
         )
         assert dup.timestamp == ts
 
-    assert profile.weekday_sample_counts[8] >= 5
-    assert profile.weekday_hourly_kw[8] == pytest.approx(1.0, abs=0.05)
+    assert sample.timestamp == weekday_dates[-1] + timedelta(minutes=30)
+    assert profile.weekday_sample_counts[8] == 8
+    # Cold-start 6 @ 1.0 kW -> EWMA twice at 1.8 kW: 1.0 -> 1.12 -> 1.222 kW
+    assert profile.weekday_hourly_kw[8] == pytest.approx(1.222, abs=0.01)
+
+    # Explicit USAGE_HISTORY_FILE override resolves directly
+    custom_hist = Path("/tmp/custom_usage_history.json")
+    assert (
+        Settings(_env_file=None, usage_history_file=custom_hist).resolved_usage_history_file()
+        == custom_hist
+    )
 
     # Weekend hour 08 falls back cleanly to weekday hour 08 when weekend count == 0
     sat_08 = datetime(2026, 11, 28, 8, 0, tzinfo=WARSAW)
@@ -206,7 +233,7 @@ def test_record_samples_weekday_weekend_ewma_cold_start_and_trend_blending() -> 
     we_fallback_val = predict_load_kwh_between(
         profile, settings, sat_08, sat_08 + timedelta(hours=1), sat_08, WARSAW, include_buffer=False
     )
-    assert wd_val == pytest.approx(1.0, abs=0.05)
+    assert wd_val == pytest.approx(1.222, abs=0.02)
     assert we_fallback_val == pytest.approx(wd_val, abs=0.05)
 
     # Record 1 weekend sample at hour 08 (1.8 kW) -> blends weight 1/4 toward weekend value
@@ -340,3 +367,86 @@ def test_bootstrap_from_log_file_parses_exclusions_and_is_idempotent(tmp_path: P
     assert profile.weekend_hourly_kw[14] == pytest.approx(1.0)
     # Second call is idempotent no-op
     assert bootstrap_from_log_file(profile, log_file, 10.0, 15, WARSAW) == 0
+
+
+def test_quantized_counter_standby_load_f004_fields_and_rotated_dst_bootstrap(
+    tmp_path: Path,
+) -> None:
+    """Verify 0.1 kWh counter standby loads, F004 fields, and rotated DST bootstrap."""
+    # 1. 0.1 kWh counter ticks for 100 W (alternating 0.0 / 0.1) & 50 W (three 0.0s, one 0.1)
+    q_prof = UsageProfileState()
+    base_ts = datetime(2026, 11, 23, 2, 0, tzinfo=WARSAW)  # Monday night
+    cum = 10.0
+    # Feed 8 pairs across 8 consecutive days inside hour 02 -> exact alternating 0.0 / 0.1 kWh!
+    for day in range(8):
+        d0 = base_ts + timedelta(days=day)
+        if d0.weekday() >= 5:
+            continue
+        inv0 = _make_inverter(soc=70, total_load_kwh=cum, now=d0)
+        record_telemetry_sample(q_prof, inv0, d0, WARSAW, 10.0, 15)
+        cum = round(cum + (0.1 if day % 2 == 1 else 0.0), 1)
+        inv1 = _make_inverter(
+            soc=69,
+            total_load_kwh=cum,
+            now=d0 + timedelta(minutes=30),
+        )
+        inv1 = inv1.model_copy(
+            update={
+                "today_grid_sell_kwh": 1.2,
+                "today_battery_charge_kwh": 2.3,
+                "today_battery_discharge_kwh": 1.4,
+            }
+        )
+        s = record_telemetry_sample(q_prof, inv1, d0 + timedelta(minutes=30), WARSAW, 10.0, 15)
+        assert s.today_grid_sell_kwh == pytest.approx(1.2)
+        assert s.today_battery_charge_kwh == pytest.approx(2.3)
+        assert s.today_battery_discharge_kwh == pytest.approx(1.4)
+
+    # True load = 100 W -> average of [0.0, 0.2, 0.0, 0.2, 0.0, 0.2] = 0.10 kW (NOT 0.20 kW!)
+    assert q_prof.weekday_sample_counts[2] == 6
+    assert q_prof.weekday_hourly_kw[2] == pytest.approx(0.10, abs=0.01)
+
+    # 2. Rotated log files (.2 -> .1 -> current), Cloud status events, and Oct 25 DST fall-back
+    log_main = tmp_path / "cheap-watts.log"
+    log_rot2 = tmp_path / "cheap-watts.log.2"
+    log_rot1 = tmp_path / "cheap-watts.log.1"
+    cloud_pfx = "cheap_watts.clients.deye[1]: Fetched Deye inverter status"
+    local_pfx = "cheap_watts.clients.deye[1]: Fetched Deye inverter status over local Solarman V5"
+
+    # Oct 25 2026 Europe/Warsaw falls back at 03:00 CEST -> 02:00 CET:
+    # 02:00 CEST -> 02:30 CEST (0.5h), 02:30 CEST -> 02:00 CET (0.5h!),
+    # and 02:00 CET -> 02:30 CET (0.5h) -> 03:00 CET (0.5h)
+    log_rot2.write_text(
+        "\n".join(
+            [
+                f"2026-10-25 02:00:00 CEST INFO     {local_pfx} | event=deye_local_status_fetched "
+                "battery_soc=80 pv_power_w=0.0 load_power_w=0.0 total_load_kwh=500.0",
+                f"2026-10-25 02:30:00 CEST INFO     {local_pfx} | event=deye_local_status_fetched "
+                "battery_soc=79 pv_power_w=0.0 load_power_w=0.0 total_load_kwh=500.1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    log_rot1.write_text(
+        "\n".join(
+            [
+                f"2026-10-25 02:00:00 CET INFO     {local_pfx} | event=deye_local_status_fetched "
+                "battery_soc=78 pv_power_w=0.0 load_power_w=0.0 total_load_kwh=500.2",
+                f"2026-10-25 02:30:00 CET INFO     {cloud_pfx} | event=deye_status_fetched "
+                "battery_soc=77 pv_power_w=0.0 load_power_w=0.0 total_load_kwh=500.2",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    log_main.write_text(
+        f"2026-10-25 03:00:00 CET INFO     {cloud_pfx} | event=deye_status_fetched "
+        "battery_soc=76 pv_power_w=0.0 load_power_w=0.0 total_load_kwh=500.3",
+        encoding="utf-8",
+    )
+
+    rot_prof = UsageProfileState()
+    boot_cnt = bootstrap_from_log_file(rot_prof, log_main, capacity_kwh=10.0, min_soc=15, tz=WARSAW)
+    assert boot_cnt == 4
+    assert rot_prof.weekend_sample_counts[2] == 4
+    # [0.2, 0.2, 0.0, 0.2] across 02:00 CEST..03:00 CET -> average 0.15 kW!
+    assert rot_prof.weekend_hourly_kw[2] == pytest.approx(0.15, abs=0.01)

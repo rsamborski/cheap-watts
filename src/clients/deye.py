@@ -269,6 +269,13 @@ class DeyeCloudClient:
         today_grid_sell_kwh = self._lookup_optional_float(
             metrics, ("dailyenergysold", "today_grid_sell")
         )
+        today_battery_charge_kwh = self._lookup_optional_float(
+            metrics, ("dailybatterycharge", "today_battery_charge", "daily_battery_charge")
+        )
+        today_battery_discharge_kwh = self._lookup_optional_float(
+            metrics,
+            ("dailybatterydischarge", "today_battery_discharge", "daily_battery_discharge"),
+        )
 
         tou_enabled, tou_slots = self._parse_tou_config(tou_payload)
         status = InverterStatus(
@@ -283,6 +290,8 @@ class DeyeCloudClient:
             today_pv_kwh=today_pv_kwh,
             today_grid_buy_kwh=today_grid_buy_kwh,
             today_grid_sell_kwh=today_grid_sell_kwh,
+            today_battery_charge_kwh=today_battery_charge_kwh,
+            today_battery_discharge_kwh=today_battery_discharge_kwh,
             tou_enabled=tou_enabled,
             tou_slots=tou_slots,
             fetched_at=datetime.now(tz=UTC),

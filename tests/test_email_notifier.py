@@ -295,3 +295,63 @@ def test_cycle_email_renders_predicted_cost_and_baseline_savings() -> None:
     assert "Est. Horizon Cost:" in body
     assert "grid-OFF -> savings" in body
     assert f"EstCost({plan.horizon_hours:.0f}h)=" in body
+
+
+def test_ev_only_notification_subject_when_tou_unchanged() -> None:
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=WARSAW)
+    day_start = datetime(2026, 11, 20, 0, 0, tzinfo=WARSAW)
+    prices = [
+        PriceSlot(
+            start=day_start + timedelta(hours=h),
+            end=day_start + timedelta(hours=h + 1),
+            price_pln_kwh=0.25 if h in (14, 15, 16) else 0.90,
+        )
+        for h in range(24)
+    ]
+    forecast = SolarForecast(
+        hours=[
+            SolarHour(
+                start=day_start + timedelta(hours=h),
+                end=day_start + timedelta(hours=h + 1),
+                irradiance_wm2=0.0,
+                estimated_kwh=0.0,
+            )
+            for h in range(24)
+        ],
+        fetched_at=now,
+    )
+    bmw = VehicleStatus(
+        vehicle_key="bmw",
+        display_name="BMW",
+        soc_pct=15,
+        is_at_home=True,
+        distance_from_home_m=10.0,
+        fetched_at=now,
+    )
+    inverter = InverterStatus(
+        device_sn="2700012345",
+        battery_soc=80,
+        tou_enabled=True,
+        tou_slots=build_idle_tou_slots(15),
+        fetched_at=now,
+    )
+    plan = plan_charging_schedule(
+        settings=Settings(_env_file=None, battery_min_soc=15),
+        inverter=inverter,
+        price_slots=prices,
+        solar_forecast=forecast,
+        vehicles=[bmw],
+        now=now,
+    )
+    steady_diff = diff_tou_schedules(inverter.tou_slots, inverter.tou_slots)
+    decision = evaluate_cycle_actions(
+        plan=plan,
+        schedule_diff=steady_diff,
+        state=AppState(),
+        cooldown_hours=12.0,
+        dry_run=False,
+        now=now,
+    )
+    msg = build_cycle_email(plan, decision, inverter, "a@example.com", "b@example.com")
+    assert msg is not None
+    assert str(msg["Subject"]) == "cheap-watts: EV charging recommended (BMW)"
