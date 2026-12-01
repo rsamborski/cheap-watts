@@ -618,6 +618,24 @@ def _extract_dp_ring_candidates(
     return windows, targets, stepped_windows, stepped_targets
 
 
+def _coalesce_adjacent_same_target(
+    wins: Sequence[list[PriceSlot]],
+    targs: Sequence[int],
+) -> tuple[list[list[PriceSlot]], list[int]]:
+    """Merge chronological back-to-back windows that share an identical `target_soc`."""
+    if not wins:
+        return [], []
+    merged_w: list[list[PriceSlot]] = [list(wins[0])]
+    merged_t: list[int] = [targs[0]]
+    for w, t in zip(wins[1:], targs[1:], strict=True):
+        if merged_w[-1][-1].end == w[0].start and merged_t[-1] == t:
+            merged_w[-1].extend(w)
+        else:
+            merged_w.append(list(w))
+            merged_t.append(t)
+    return merged_w, merged_t
+
+
 def _candidate_variants(
     dp_windows: list[list[PriceSlot]],
     dp_targets: list[int],
@@ -655,6 +673,9 @@ def _candidate_variants(
             t0 = dp_targets[0]
             for delta in (-2, -1, 1, 2):
                 candidates.append((dp_windows, [_clamp(t0 + delta)]))
+            if stepped_targets != dp_targets:
+                for s0 in range(t0, max_soc + 1, 2):
+                    candidates.append((dp_windows, [_clamp(s0)]))
             candidates.append((dp_windows, [max_soc]))
             w0 = dp_windows[0]
             if len(w0) >= 2 and any(
@@ -668,7 +689,13 @@ def _candidate_variants(
             for d0 in (-2, -1, 0, 1, 2):
                 for d1 in (-2, -1, 0, 1, 2):
                     candidates.append((dp_windows, [_clamp(t0 + d0), _clamp(t1 + d1)]))
+            if stepped_targets != dp_targets:
+                for s0 in range(t0, max_soc + 1, 2):
+                    candidates.append((dp_windows, [_clamp(s0), _clamp(t1)]))
+                for s1 in range(t1, max_soc + 1, 2):
+                    candidates.append((dp_windows, [_clamp(t0), _clamp(s1)]))
             candidates.append((dp_windows, [_clamp(t0), max_soc]))
+            candidates.append((dp_windows, [max_soc, _clamp(t1)]))
             candidates.append((dp_windows, [max_soc, max_soc]))
 
     if eligible_slots:
@@ -684,13 +711,14 @@ def _candidate_variants(
     seen: set[tuple[tuple[tuple[float, ...], ...], tuple[int, ...]]] = set()
     unique: list[tuple[list[list[PriceSlot]], list[int]]] = []
     for wins, targs in candidates:
+        norm_wins, norm_targs = _coalesce_adjacent_same_target(wins, targs)
         key = (
-            tuple(tuple(s.start.timestamp() for s in w) for w in wins),
-            tuple(targs),
+            tuple(tuple(s.start.timestamp() for s in w) for w in norm_wins),
+            tuple(norm_targs),
         )
         if key not in seen:
             seen.add(key)
-            unique.append((wins, targs))
+            unique.append((norm_wins, norm_targs))
     return unique
 
 
@@ -758,7 +786,7 @@ def _optimize_deye_schedule(
     def _eval_candidate(
         wins: list[list[PriceSlot]],
         targs: list[int],
-    ) -> tuple[float, int, int, float, list[TouSlot], TrajectoryResult]:
+    ) -> tuple[float, int, int, int, int, float, list[TouSlot], TrajectoryResult]:
         tou = map_windows_to_tou_slots(
             windows=wins,
             planned_soc=targs[-1] if targs else settings.battery_min_soc,
@@ -779,28 +807,43 @@ def _optimize_deye_schedule(
         )
         first_ts = wins[0][0].start.timestamp() if wins else 0.0
         total_h = sum(len(w) for w in wins)
-        return (total_obj, len(wins), total_h, first_ts, tou, ring_sim)
+        stepped_splits = sum(
+            1 for i in range(len(wins) - 1) if wins[i][-1].end == wins[i + 1][0].start
+        )
+        disjoint_blocks = len(wins) - stepped_splits
+        sum_targs = sum(targs)
+        return (
+            total_obj,
+            disjoint_blocks,
+            stepped_splits,
+            total_h,
+            sum_targs,
+            first_ts,
+            tou,
+            ring_sim,
+        )
 
     idle_eval = _eval_candidate([], [])
     best = idle_eval
     best_wins: list[list[PriceSlot]] = []
     best_targs: list[int] = []
+    split_hurdle = settings.min_stepped_split_savings_pln
     for wins, targs in variants[1:]:
         cand = _eval_candidate(wins, targs)
         gain_vs_idle = idle_eval[0] - cand[0]
         # Avoid turning Deye relays ON for trivial <15 grosze maintenance charge
-        if cand[5].battery_grid_charged_kwh < 0.30 and gain_vs_idle < 0.15:
+        if cand[7].battery_grid_charged_kwh < 0.30 and gain_vs_idle < 0.15:
             continue
-        # Require at least 0.03 PLN (3 grosze) savings per additional active TOU window
-        cand_score = round(cand[0] + 0.03 * cand[1], 4)
-        best_score = round(best[0] + 0.03 * best[1], 4)
-        cand_key = (cand_score, cand[1], cand[2], cand[3])
-        best_key = (best_score, best[1], best[2], best[3])
+        # Require >= 0.03 PLN per disjoint block and >= split_hurdle per stepped split
+        cand_score = round(cand[0] + 0.03 * cand[1] + split_hurdle * cand[2], 4)
+        best_score = round(best[0] + 0.03 * best[1] + split_hurdle * best[2], 4)
+        cand_key = (cand_score, cand[2], cand[1], cand[3], cand[4], cand[5])
+        best_key = (best_score, best[2], best[1], best[3], best[4], best[5])
         if cand_key < best_key and gain_vs_idle > 1e-4:
             best = cand
             best_wins, best_targs = wins, targs
 
-    _, _, _, _, chosen_tou, ring_sim = best
+    _, _, _, _, _, _, chosen_tou, ring_sim = best
 
     ring_planned = [
         PlannedWindow(

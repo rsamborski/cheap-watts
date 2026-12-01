@@ -146,6 +146,7 @@ uv run cheap-watts postpone -v mini --clear
 | `BATTERY_MAX_CHARGE_KW` | `5.0` | Expected grid charging power (kW) used to size window duration. |
 | `BATTERY_ROUND_TRIP_EFFICIENCY` | `0.90` | Battery charge/discharge round-trip efficiency used to filter uneconomic tariff spreads. |
 | `MIN_REPLAN_SAVINGS_PLN` | `1.0` | Minimum expected PLN savings required for an intra-day rolling MPC TOU replan. |
+| `MIN_STEPPED_SPLIT_SAVINGS_PLN` | `0.50` | Minimum PLN savings required to split a contiguous charging window into stepped `target_soc` sub-slots instead of merging. |
 | `TYPICAL_DAILY_USAGE_KWH` | `12.0` | Cold-start / fallback 24h household consumption in kWh before history is learned. |
 | `USAGE_BUFFER_PCT` | `10.0` | Safety buffer (%) added to predicted household usage for unexpected loads. |
 | `USAGE_HISTORY_FILE` | `""` (`<state_dir>/usage_history.json`) | Optional override path for persisted 30-min telemetry and weekday/weekend load profiles. |

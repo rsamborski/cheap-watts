@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     battery_max_charge_kw: float = Field(default=5.0, gt=0)
     battery_round_trip_efficiency: float = Field(default=0.90, gt=0.5, le=1.0)
     min_replan_savings_pln: float = Field(default=1.0, ge=0.0)
+    min_stepped_split_savings_pln: float = Field(default=0.50, ge=0.0)
     typical_daily_usage_kwh: float = Field(default=12.0, gt=0)
     usage_buffer_pct: float = Field(default=10.0, ge=0.0, le=100.0)
 

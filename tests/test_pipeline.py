@@ -1102,7 +1102,7 @@ def test_overnight_ev_charging_replans_deye_to_cheapest_daytime_hours(
     assert len(sent_emails) == 2
     state_2 = store.load()
     assert [(s.start_time, s.end_time) for s in state_2.last_deye_schedule if s.grid_charge] == [
-        ("12:00", "16:00"),
+        ("12:00", "15:00"),
         ("16:00", "17:00"),
     ]
     assert "mini" in state_2.deye_plan_ev_constraints

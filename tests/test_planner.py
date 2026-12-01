@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.config import Settings
+from src.engine.dp import _coalesce_adjacent_same_target
 from src.engine.planner import (
     build_idle_tou_slots,
     build_simulation_context,
@@ -17,6 +18,7 @@ from src.engine.planner import (
     should_replan_deye_schedule,
     simulate_tou_trajectory,
 )
+from src.engine.usage import UsageProfileState
 from src.models import (
     ChargingPlan,
     DaylightWindow,
@@ -2046,3 +2048,117 @@ def test_sunny_ev_overnight_microbridge_and_f003_deferral_paths() -> None:
         },
     )
     assert pinned_plan.ev_recommendations[0].recommended_window == "11:00-15:00"
+
+
+def test_stepped_split_threshold_merges_small_midday_dip_and_keeps_large_cliff() -> None:
+    """Require >= 0.50 PLN savings to split contiguous charging blocks into stepped targets."""
+    day0 = datetime(2026, 12, 1, 0, 0, tzinfo=WARSAW)
+    rates = [
+        1.265,
+        1.265,
+        1.263,
+        1.249,
+        1.241,
+        1.987,
+        2.158,
+        2.147,
+        1.905,
+        1.752,
+        1.670,
+        1.6696,
+        1.7188,
+        1.5041,
+        1.98,
+        2.30,
+        2.45,
+        2.50,
+        2.40,
+        2.15,
+        1.90,
+        1.70,
+        1.55,
+        1.25,
+    ]
+    prices = _make_hourly_prices(day0, rates)
+    forecast = _make_solar_forecast(
+        day0,
+        [0.4 if h in (11, 12, 13) else 0.0 for h in range(48)],
+    )
+    usage_profile = UsageProfileState(
+        weekday_hourly_kw=[
+            0.37,
+            0.37,
+            0.40,
+            0.30,
+            0.27,
+            0.27,
+            0.37,
+            0.93,
+            0.65,
+            0.39,
+            0.40,
+            0.36,
+            0.56,
+            0.64,
+            0.59,
+            0.45,
+            0.64,
+            0.64,
+            0.68,
+            0.72,
+            0.58,
+            0.47,
+            0.33,
+            0.40,
+        ],
+        weekday_sample_counts=[10] * 24,
+    )
+    now = datetime(2026, 12, 1, 11, 48, 57, tzinfo=WARSAW)
+    base_kwargs = dict(
+        _env_file=None,
+        battery_capacity_kwh=10.0,
+        battery_min_soc=15,
+        battery_target_soc=95,
+        battery_max_charge_kw=2.0,
+        typical_daily_usage_kwh=12.0,
+    )
+
+    # 1. Default min_stepped_split_savings_pln=0.50 merges 11:00-14:00 (skips small split churn)
+    merged_plan = plan_charging_schedule(
+        settings=Settings(**base_kwargs),
+        inverter=_make_inverter(soc=24, tou_slots=build_idle_tou_slots(15)),
+        price_slots=prices,
+        solar_forecast=forecast,
+        usage_profile=usage_profile,
+        now=now,
+    )
+    merged_active = [
+        (s.start_time, s.end_time, s.target_soc)
+        for s in merged_plan.target_tou_slots
+        if s.grid_charge
+    ]
+    assert [(s[0], s[1]) for s in merged_active] == [("11:00", "14:00"), ("23:00", "00:00")]
+    assert 60 <= merged_active[0][2] < 95
+
+    # 2. Lowering threshold to 0.05 PLN recovers the stepped ramp split
+    split_plan = plan_charging_schedule(
+        settings=Settings(**base_kwargs, min_stepped_split_savings_pln=0.05),
+        inverter=_make_inverter(soc=24, tou_slots=build_idle_tou_slots(15)),
+        price_slots=prices,
+        solar_forecast=forecast,
+        usage_profile=usage_profile,
+        now=now,
+    )
+    split_active = [
+        (s.start_time, s.end_time) for s in split_plan.target_tou_slots if s.grid_charge
+    ]
+    assert split_active == [("11:00", "13:00"), ("13:00", "14:00"), ("23:00", "00:00")]
+
+    # 3. _coalesce_adjacent_same_target merges abutting equal targets and keeps others separate
+    assert _coalesce_adjacent_same_target([], []) == ([], [])
+    w_same, t_same = _coalesce_adjacent_same_target(
+        [[prices[11], prices[12]], [prices[13]], [prices[23]]],
+        [68, 68, 35],
+    )
+    assert [len(w) for w in w_same] == [3, 1]
+    assert t_same == [68, 35]
